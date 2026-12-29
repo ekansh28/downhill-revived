@@ -31,14 +31,15 @@ const PTR: usize = size_of::<*const u8>();
 fn all() -> Vec<(&'static str, usize, usize, Vec<Field>)> {
     vec![
         fields!(DhdrDeviceDesc { size: u32, abi: u32, flags: u32, vendor_id: u32, device_id: u32, log_level: u32,
-                                 dxc_path: *const u8 }),
+                                 dxc_path: *const u8, window: *const u8 }),
         fields!(DhdrExactStats { submits: u64, reads: u64, read_ticks: u64, dispatches: u64, bytes_written: u64,
                                  copies: u64 }),
         fields!(DhdrWindow { kind: u32, reserved: u32, a: u64, b: u64 }),
         fields!(DhdrVertex { x: f32, y: f32, z: f32, s: f32, t: f32, q: f32, fog: f32, rgba: u32 }),
         fields!(DhdrNativeConstants { target: [f32; 2], flags: u32, atst: u32, aref: u32, alpha_scale: f32,
                                       texa_alpha: f32, scale: u32, fog: [f32; 4], tex_offset: [i32; 2],
-                                      tex_size: [u32; 2], wrap: [u32; 4], region: [u32; 4] }),
+                                      tex_size: [u32; 2], wrap: [u32; 4], region: [u32; 4],
+                                      mesh_offset: [f32; 4], mesh_clip: [f32; 4], mesh_fog: [f32; 4] }),
         fields!(DhdrConvertConstants { tex: [u32; 4], size: [u32; 4], slot: [[u32; 4]; 4], pages: [u8; 512],
                                        palette: [u32; 256] }),
         fields!(DhdrCommand { kind: u8, depth_key: u8, color_mask: u8, pad: u8, target: i16, depth: i16,
@@ -58,7 +59,7 @@ fn all() -> Vec<(&'static str, usize, usize, Vec<Field>)> {
                                     self_copies: u64, self_copy_px: u64, copies: u64, copy_px: u64, imports: u64,
                                     import_px: u64, two_pass_draws: u64 }),
         fields!(DhdrPresentRect { rect: [f32; 4], cut: [i32; 4], window_w: u32, window_h: u32, resize: u32,
-                                  pad: u32 }),
+                                  fill: u32 }),
     ]
 }
 
@@ -78,7 +79,7 @@ fn every_field_listed_and_no_implicit_padding() {
 #[test]
 fn pointers_come_last_and_the_prefix_is_target_independent() {
     // The pointer-free prefix of each struct with pointers, the same on every target.
-    let prefix = [("DhdrDeviceDesc", 24usize, 1usize), ("DhdrCommand", 168, 3), ("DhdrConvert", 1640, 1),
+    let prefix = [("DhdrDeviceDesc", 24usize, 2usize), ("DhdrCommand", 216, 3), ("DhdrConvert", 1640, 1),
                   ("DhdrPicture", 88, 5)];
     for (name, size, _align, fields) in all() {
         let first_ptr = fields.iter().position(|f| f.0 == "dxc_path" || f.0 == "texture" || f.0 == "base"
@@ -103,15 +104,15 @@ fn pointers_come_last_and_the_prefix_is_target_independent() {
 #[test]
 fn sizes_the_header_documents() {
     assert_eq!(size_of::<DhdrVertex>(), 32);
-    assert_eq!(size_of::<DhdrNativeConstants>(), 96);
+    assert_eq!(size_of::<DhdrNativeConstants>(), 144);
     assert_eq!(size_of::<DhdrConvertConstants>(), 1632);
     assert_eq!(size_of::<DhdrSurfaceInfo>(), 40);
     assert_eq!(size_of::<DhdrWindow>(), 24);
     assert_eq!(size_of::<DhdrExactStats>(), 48);
     assert_eq!(size_of::<DhdrPictureResult>(), 80);
     assert_eq!(size_of::<DhdrPresentRect>(), 48);
-    assert_eq!(size_of::<DhdrDeviceDesc>(), 24 + PTR);
-    assert_eq!(size_of::<DhdrCommand>(), 168 + 3 * PTR);
+    assert_eq!(size_of::<DhdrDeviceDesc>(), 24 + 2 * PTR);
+    assert_eq!(size_of::<DhdrCommand>(), 216 + 3 * PTR);
     assert_eq!(size_of::<DhdrConvert>(), 1640 + PTR);
     assert_eq!(size_of::<DhdrPicture>(), 88 + 5 * PTR);
     // Opaque handles are zero-sized markers; only pointers to them cross the ABI.
@@ -121,17 +122,17 @@ fn sizes_the_header_documents() {
     assert_eq!(size_of::<DhdrTexture>(), 0);
     if cfg!(target_arch = "x86_64") {
         assert_eq!((size_of::<DhdrDeviceDesc>(), size_of::<DhdrCommand>(), size_of::<DhdrConvert>(),
-                    size_of::<DhdrPicture>()), (32, 192, 1648, 128));
+                    size_of::<DhdrPicture>()), (40, 240, 1648, 128));
     }
 }
 
 #[test]
 fn constants() {
-    assert_eq!(DHDR_ABI_VERSION, 1);
+    assert_eq!(DHDR_ABI_VERSION, 5);
     assert_eq!([DHDR_DEV_VULKAN, DHDR_DEV_FXC, DHDR_DEV_DEBUG, DHDR_DEV_VALIDATION, DHDR_DEV_FALLBACK,
-                DHDR_DEV_NO_DUAL_SOURCE], [1, 2, 4, 8, 16, 32]);
+                DHDR_DEV_NO_DUAL_SOURCE, DHDR_DEV_DUAL_SOURCE], [1, 2, 4, 8, 16, 32, 64]);
     assert_eq!([DHDR_LOG_ERROR, DHDR_LOG_WARN, DHDR_LOG_INFO], [1, 2, 3]);
-    assert_eq!([DHDR_FEAT_DUAL_SOURCE, DHDR_FEAT_RENDER_PIPELINES], [1, 2]);
+    assert_eq!([DHDR_FEAT_DUAL_SOURCE, DHDR_FEAT_RENDER_PIPELINES, DHDR_FEAT_VULKAN], [1, 2, 4]);
     assert_eq!([DHDR_B_VRAM, DHDR_B_SNAPSHOT, DHDR_B_STATES, DHDR_B_PRIMITIVES, DHDR_B_BINS, DHDR_B_DISPLAY,
                 DHDR_B_COPY, DHDR_B_READBACK, DHDR_B_STAGED, DHDR_B_BATCHES, DHDR_B_UPLOAD, DHDR_B_COUNT],
                [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);

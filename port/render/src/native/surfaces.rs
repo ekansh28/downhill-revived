@@ -43,6 +43,7 @@ use crate::device::Gpu;
 use crate::native::arenas::Arenas;
 use crate::native::init::Objects;
 use crate::native::pipelines::gputimes;
+use crate::native::scale;
 use crate::native::shared::NativeShared;
 use crate::native::Native;
 
@@ -51,6 +52,11 @@ pub const SURFACES: usize = DHDR_NATIVE_SURFACES as usize;
 
 /// The import texture's side (a page of IMPORT or ALPHA_UPLOAD pixels at 1x).
 const IMPORT_SIDE: u32 = 64;
+
+/// The import atlas: at most ATLAS_PAGES x ATLAS_PAGES pages of IMPORT_SIDE, where a run of
+/// upscaled IMPORT pages into one surface waits to be drawn in one pass (finding 281). A device that
+/// refuses it gets one with half the side, down to one page (`Surfaces::atlas_texture`).
+const ATLAS_PAGES: u32 = 16;
 
 /// One surface's texture. Set only by this module.
 #[derive(Default)]
@@ -61,7 +67,7 @@ pub struct Surface {
     /// A colour surface's draw bind group (group 1 with the nearest sampler), made when first
     /// sampled (`group`).
     group: Option<wgpu::BindGroup>,
-    /// Its resolution scale (C decides it once).
+    /// Its resolution scale code (C decides it once; scale.rs).
     pub scale: u32,
     /// The texture's size in scaled pixels (0 x 0 without one).
     pub size: [u32; 2],
@@ -78,6 +84,16 @@ struct Grow {
     depth: bool,
 }
 
+/// An upscaled IMPORT page waiting in the atlas (`Surfaces::import`): its command's rectangle (GS
+/// pixels) and its slot.
+struct Pending {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    slot: u32,
+}
+
 /// The scratch texture and its draw bind group.
 struct Scratch {
     texture: wgpu::Texture,
@@ -92,7 +108,7 @@ struct DepthFill {
 }
 
 /// The Z fill (replays only): each pixel's depth is the float whose bits the source holds.
-const DEPTH_FILL_WGSL: &str = r#"
+pub(crate) const DEPTH_FILL_WGSL: &str = r#"
 @group(0) @binding(0) var fill_source: texture_2d<u32>;
 @vertex
 fn fill_vertex(@builtin(vertex_index) id: u32) -> @builtin(position) vec4<f32> {
@@ -115,6 +131,14 @@ pub struct Surfaces {
     /// 64 x 64 RGBA8 (TextureBinding | CopyDst): IMPORT pages for upscaled surfaces, ALPHA_UPLOAD
     /// pages. Made on first use.
     import: Option<(wgpu::Texture, wgpu::TextureView)>,
+    /// The import atlas (TextureBinding | CopyDst), made on first use, and the pages in it not yet
+    /// drawn, all into surface `pending_target` (`flush_imports`).
+    atlas: Option<(wgpu::Texture, wgpu::TextureView)>,
+    /// Its side in pages: what it was made with, or the next size to try (ATLAS_PAGES at first;
+    /// DHD_NATIVE_ATLAS_PAGES, a power of two up to it, for tests).
+    atlas_pages: u32,
+    pending: Vec<Pending>,
+    pending_target: usize,
     fill: Option<DepthFill>,
 }
 
@@ -274,20 +298,41 @@ fn copy_box(encoder: &mut wgpu::CommandEncoder, from: &wgpu::Texture, from_size:
 /// and `bind` as group 1.
 #[allow(clippy::too_many_arguments)]
 fn rect_pass(kit: &mut Kit, view: &wgpu::TextureView, size: [u32; 2], pipe: &wgpu::RenderPipeline, map: [f32; 4],
-             bind: &wgpu::BindGroup, x: u32, y: u32, mut w: u32, mut h: u32) {
-    if x >= size[0] || y >= size[1] {
+             bind: &wgpu::BindGroup, x: u32, y: u32, w: u32, h: u32) {
+    rect_passes(kit, view, size, pipe, bind, &[Rect { map, x, y, w, h }]);
+}
+
+/// A rectangle of `rect_passes`: its 16 bytes of constants and where it draws (texture pixels).
+struct Rect {
+    map: [f32; 4],
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+/// `rect_pass` for several rectangles, in order, in one pass (the same pixels as a pass each: each
+/// draw loads what the one before it stored).
+fn rect_passes(kit: &mut Kit, view: &wgpu::TextureView, size: [u32; 2], pipe: &wgpu::RenderPipeline,
+               bind: &wgpu::BindGroup, rects: &[Rect]) {
+    let mut draws = Vec::with_capacity(rects.len());
+    for r in rects {
+        if r.x >= size[0] || r.y >= size[1] {
+            continue;
+        }
+        let (w, h) = (r.w.min(size[0] - r.x), r.h.min(size[1] - r.y));
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let mut bytes = [0u8; 16];
+        for (i, v) in r.map.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        draws.push((kit.arenas.constants(&bytes), r.x, r.y, w, h));
+    }
+    if draws.is_empty() {
         return;
     }
-    w = w.min(size[0] - x);
-    h = h.min(size[1] - y);
-    if w == 0 || h == 0 {
-        return;
-    }
-    let mut bytes = [0u8; 16];
-    for (i, v) in map.iter().enumerate() {
-        bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-    }
-    let offset = kit.arenas.constants(&bytes);
     let Some(uniforms) = kit.arenas.uniform_group() else {
         crate::host::log("gs native: a surface pass before the arenas were reserved (skipped)");
         return;
@@ -308,22 +353,23 @@ fn rect_pass(kit: &mut Kit, view: &wgpu::TextureView, size: [u32; 2], pipe: &wgp
         multiview_mask: None,
     });
     pass.set_pipeline(pipe);
-    pass.set_bind_group(0, uniforms, &[offset]);
     pass.set_bind_group(1, bind, &[]);
-    pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
-    pass.set_scissor_rect(x, y, w, h);
-    pass.draw(0..3, 0..1);
+    for (offset, x, y, w, h) in draws {
+        pass.set_bind_group(0, uniforms, &[offset]);
+        pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
+        pass.set_scissor_rect(x, y, w, h);
+        pass.draw(0..3, 0..1);
+    }
 }
 
-/// native_blit: a w x h rectangle (GS pixels) of a texture at scale `from`, at (sx, sy), into
-/// surface t at (x, y), when the scales differ (native.wgsl native_blit).
+/// native_blit's rectangle: where a w x h rectangle (GS pixels) at (x, y) of a surface at scale
+/// code `tt` (its texture `size`) lands in texture pixels, and its constants for a source at scale
+/// code `from` read at (sx, sy); None when nothing of it is on the surface.
 #[allow(clippy::too_many_arguments)]
-fn blit(kit: &mut Kit, source: &wgpu::TextureView, from: u32, sx: i32, sy: i32, t: &Surface, x: i32, y: i32,
-        mut w: i32, mut h: i32) {
-    let tt = t.scale;
-    let Some(view) = t.view.as_ref().filter(|_| tt != 0) else { return };
+fn blit_rect(tt: u32, size: [u32; 2], from: u32, sx: i32, sy: i32, x: i32, y: i32, mut w: i32, mut h: i32)
+             -> Option<Rect> {
     // C: int arithmetic on the GS pixel rectangle against the texture's size / scale.
-    let (tw, th) = ((t.size[0] / tt) as i32, (t.size[1] / tt) as i32);
+    let (tw, th) = (scale::gs(size[0], tt) as i32, scale::gs(size[1], tt) as i32);
     if x.wrapping_add(w) > tw {
         w = tw.wrapping_sub(x);
     }
@@ -331,13 +377,29 @@ fn blit(kit: &mut Kit, source: &wgpu::TextureView, from: u32, sx: i32, sy: i32, 
         h = th.wrapping_sub(y);
     }
     if w <= 0 || h <= 0 || x < 0 || y < 0 {
-        return;
+        return None;
     }
-    let map = [sx.wrapping_sub(x) as f32, sy.wrapping_sub(y) as f32, tt as f32, from as f32];
+    let ((left, width), (top, height)) = (scale::span(x, w, tt), scale::span(y, h, tt));
+    Some(Rect {
+        map: [sx.wrapping_sub(x) as f32, sy.wrapping_sub(y) as f32, scale::factor(tt), scale::factor(from)],
+        x: left,
+        y: top,
+        w: width,
+        h: height,
+    })
+}
+
+/// native_blit: a w x h rectangle (GS pixels) of a texture at scale `from`, at (sx, sy), into
+/// surface t at (x, y), when the scales differ (native.wgsl native_blit).
+#[allow(clippy::too_many_arguments)]
+fn blit(kit: &mut Kit, source: &wgpu::TextureView, from: u32, sx: i32, sy: i32, t: &Surface, x: i32, y: i32,
+        w: i32, h: i32) {
+    let tt = t.scale;
+    let Some(view) = t.view.as_ref().filter(|_| tt != 0) else { return };
+    let Some(rect) = blit_rect(tt, t.size, from, sx, sy, x, y, w, h) else { return };
     let (gpu, layout, pipe, dummy) = (kit.gpu, kit.blit_layout, kit.blit_pipe, kit.dummy_view);
     let bind = group(gpu, layout, &[view_entry(0, source), view_entry(1, dummy)]);
-    rect_pass(kit, view, t.size, pipe, map, &bind, (x as u32).wrapping_mul(tt), (y as u32).wrapping_mul(tt),
-              (w as u32).wrapping_mul(tt), (h as u32).wrapping_mul(tt));
+    rect_passes(kit, view, t.size, pipe, &bind, &[rect]);
 }
 
 /// native_grow_depth: a Z surface's old contents (`from`, `size`) drawn into its new, larger
@@ -385,8 +447,34 @@ impl Surfaces {
             scratch: None,
             scratch_size: [0, 0],
             import: None,
+            atlas: None,
+            atlas_pages: std::env::var("DHD_NATIVE_ATLAS_PAGES").ok().and_then(|v| v.parse::<u32>().ok())
+                .filter(|p| p.is_power_of_two() && *p <= ATLAS_PAGES).unwrap_or(ATLAS_PAGES),
+            pending: Vec::new(),
+            pending_target: 0,
             fill: None,
         }
+    }
+
+    /// The surfaces' textures (the grown ones' old textures and the scratch too) in the renderer's
+    /// totals (`crate::memory`, finding 281): RGBA8 and depth32float are 4 bytes a pixel.
+    fn publish(&self) {
+        let px = |s: [u32; 2]| s[0] as u64 * s[1] as u64 * 4;
+        let live = self.list.iter().filter(|s| s.texture.is_some());
+        let (mut count, mut bytes) = live.fold((0u64, 0u64), |(c, b), s| (c + 1, b + px(s.size)));
+        for g in &self.grows {
+            count += 1;
+            bytes += px(g.size);
+        }
+        if self.scratch.is_some() {
+            count += 1;
+            bytes += px(self.scratch_size);
+        }
+        if self.atlas.is_some() {
+            count += 1;
+            bytes += px([self.atlas_pages * IMPORT_SIDE; 2]);
+        }
+        crate::memory::set(crate::memory::Part::Surfaces, count, bytes);
     }
 
     /// Surface `index`, or None past the last.
@@ -438,6 +526,7 @@ impl Surfaces {
                 self.grows.push(Grow { index, texture, view, size: old_size, depth });
             }
         }
+        self.publish();
         Ok([w, h])
     }
 
@@ -459,6 +548,7 @@ impl Surfaces {
                 kit.encoder.copy_texture_to_texture(at(&g.texture, 0, 0), at(texture, 0, 0), extent(g.size[0], g.size[1]));
             }
         }
+        self.publish();
         Ok(())
     }
 
@@ -490,6 +580,7 @@ impl Surfaces {
                 let group = texture_group(kit.gpu, kit.texture_layout, kit.nearest, &view);
                 self.scratch = Some(Scratch { texture, view, group });
                 self.scratch_size = [w, h];
+                self.publish();
                 true
             }
             Err(e) => {
@@ -510,6 +601,62 @@ impl Surfaces {
             }
         }
         self.import.is_some()
+    }
+
+    /// The import atlas, made on first use; false when it could not be. A device that refuses it
+    /// (a phone short of memory) gets half the side, down to one page, and that size is kept.
+    fn atlas_texture(&mut self, gpu: &Gpu) -> bool {
+        while self.atlas.is_none() {
+            let side = self.atlas_pages * IMPORT_SIDE;
+            match new_texture(gpu, side, side, wgpu::TextureFormat::Rgba8Unorm,
+                              wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                              "native import atlas") {
+                Ok(t) => {
+                    self.atlas = Some(t);
+                    self.publish();
+                }
+                Err(e) if self.atlas_pages > 1 => {
+                    self.atlas_pages /= 2;
+                    crate::host::log(&format!("{e}; the import atlas tries {} pages a side", self.atlas_pages));
+                }
+                Err(e) => {
+                    crate::host::log(&e);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether upscaled IMPORT pages wait in the atlas (`import`); render.rs draws them
+    /// (`flush_imports`) before any other command and at the picture's end.
+    pub fn importing(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// The pages waiting in the atlas drawn into their surface, in order, in one pass: one bind
+    /// group and one pass for a run of IMPORT pages instead of a copy, a group and a pass each
+    /// (finding 281). The same blit with the same constants but the source's offset, so the same
+    /// pixels.
+    pub fn flush_imports(&mut self, kit: &mut Kit) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let t = &self.list[self.pending_target];
+        let tt = t.scale;
+        let (Some(view), Some((_, atlas))) = (t.view.as_ref().filter(|_| tt != 0 && !t.depth), self.atlas.as_ref())
+        else {
+            self.pending.clear();
+            return;
+        };
+        let pages = self.atlas_pages;
+        let rects: Vec<Rect> = self.pending.drain(..).filter_map(|p| {
+            let (ax, ay) = ((p.slot % pages * IMPORT_SIDE) as i32, (p.slot / pages * IMPORT_SIDE) as i32);
+            blit_rect(tt, t.size, 1, ax, ay, p.x, p.y, p.w, p.h)
+        }).collect();
+        let (gpu, layout, pipe, dummy) = (kit.gpu, kit.blit_layout, kit.blit_pipe, kit.dummy_view);
+        let bind = group(gpu, layout, &[view_entry(0, atlas), view_entry(1, dummy)]);
+        rect_passes(kit, view, t.size, pipe, &bind, &rects);
     }
 
     /// A COPY, IMPORT or ALPHA_UPLOAD command (`pixels`: `Picture::pixels` of it); the counts go
@@ -540,14 +687,14 @@ impl Surfaces {
             }
             return;
         }
-        let ss = s.scale as i32;
+        let ss = s.scale;
         let (sx, sy, x, y) = (k.sx, k.sy, k.x, k.y);
         let (mut w, mut h) = (k.w, k.h);
         if ss == 0 {
             return;
         }
-        let (sw, sh) = (s.size[0] as i32 / ss, s.size[1] as i32 / ss);
-        let (tw, th) = (t.size[0] as i32 / ss, t.size[1] as i32 / ss);
+        let (sw, sh) = (scale::gs(s.size[0], ss) as i32, scale::gs(s.size[1], ss) as i32);
+        let (tw, th) = (scale::gs(t.size[0], ss) as i32, scale::gs(t.size[1], ss) as i32);
         if sx.wrapping_add(w) > sw {
             w = sw.wrapping_sub(sx);
         }
@@ -565,9 +712,25 @@ impl Surfaces {
         }
         out.copies += 1;
         out.copy_px += w as u64 * h as u64;
-        let (bx, by) = ((sx * ss) as u32, (sy * ss) as u32);
-        let (bw, bh) = ((w * ss) as u32, (h * ss) as u32);
-        let (dx, dy) = ((x * ss) as u32, (y * ss) as u32);
+        let ((bx, bw), (by, bh)) = (scale::span(sx, w, ss), scale::span(sy, h, ss));
+        let (dx, dy) = (scale::px(x, ss), scale::px(y, ss));
+        if !scale::same_texels(sx.wrapping_sub(x), ss) || !scale::same_texels(sy.wrapping_sub(y), ss) {
+            // A fractional scale (finding 287) whose GS offset moves the texels' pattern: drawn
+            // through the blit, each texel from the one under its centre (from a copy in the
+            // scratch texture when the surface copies onto itself).
+            if si == ti {
+                if !self.scratch(kit, bx.wrapping_add(bw), by.wrapping_add(bh)) {
+                    return;
+                }
+                let (s, scratch) = (&self.list[si], self.scratch.as_ref().expect("scratch made"));
+                let texture = s.texture.as_ref().expect("checked above");
+                copy_box(kit.encoder, texture, s.size, bx, by, &scratch.texture, self.scratch_size, bx, by, bw, bh);
+                blit(kit, &scratch.view, ss, sx, sy, s, x, y, w, h);
+            } else if let Some(view) = &self.list[si].view {
+                blit(kit, view, ss, sx, sy, &self.list[ti], x, y, w, h);
+            }
+            return;
+        }
         if si == ti {
             if !self.scratch(kit, bx.wrapping_add(bw), by.wrapping_add(bh)) {
                 return;
@@ -611,15 +774,25 @@ impl Surfaces {
                 }
             }
         } else if k.w <= IMPORT_SIDE as i32 && k.h <= IMPORT_SIDE as i32 {
-            if let Some(p) = pixels.filter(|_| self.import_texture(kit.gpu)) {
-                let (import, import_view) = self.import.as_ref().expect("made above");
-                let (w, h) = (k.w as u32, k.h as u32);
-                let (offset, stride) = kit.arenas.upload(p, w, h);
-                if let Some(buffer) = kit.arenas.upload_buffer() {
-                    kit.encoder.copy_buffer_to_texture(upload_source(buffer, offset, stride, h), at(import, 0, 0),
-                                                       extent(w, h));
+            // Into the atlas; drawn with the rest of its run (`flush_imports`).
+            if let Some(p) = pixels {
+                let full = self.pending.len() as u32 >= self.atlas_pages * self.atlas_pages;
+                if !self.pending.is_empty() && (self.pending_target != ti || full) {
+                    self.flush_imports(kit);
                 }
-                blit(kit, import_view, 1, 0, 0, &self.list[ti], k.x, k.y, k.w, k.h);
+                if self.atlas_texture(kit.gpu) {
+                    let (atlas, _) = self.atlas.as_ref().expect("made above");
+                    let slot = self.pending.len() as u32;
+                    let (ax, ay) = (slot % self.atlas_pages * IMPORT_SIDE, slot / self.atlas_pages * IMPORT_SIDE);
+                    let (w, h) = (k.w as u32, k.h as u32);
+                    let (offset, stride) = kit.arenas.upload(p, w, h);
+                    if let Some(buffer) = kit.arenas.upload_buffer() {
+                        kit.encoder.copy_buffer_to_texture(upload_source(buffer, offset, stride, h),
+                                                           at(atlas, ax, ay), extent(w, h));
+                    }
+                    self.pending.push(Pending { x: k.x, y: k.y, w: k.w, h: k.h, slot });
+                    self.pending_target = ti;
+                }
             }
         }
         out.imports += 1;
@@ -633,10 +806,10 @@ impl Surfaces {
     fn alpha_upload(&mut self, kit: &mut Kit, k: &DhdrCommand, pixels: Option<&[u32]>) {
         let Some(ti) = surface_index(k.target) else { return };
         let ss = self.list[ti].scale;
-        let left = (k.x as u32).wrapping_mul(ss);
-        let top = (k.y as u32).wrapping_mul(ss);
-        let right = (k.x.wrapping_add(64) as u32).wrapping_mul(ss);
-        let bottom = (k.y.wrapping_add(32) as u32).wrapping_mul(ss);
+        let left = scale::px(k.x, ss);
+        let top = scale::px(k.y, ss);
+        let right = scale::px(k.x.wrapping_add(64), ss);
+        let bottom = scale::px(k.y.wrapping_add(32), ss);
         {
             let s = &self.list[ti];
             if s.texture.is_none() || s.depth {
@@ -660,10 +833,10 @@ impl Surfaces {
         if let Some(buffer) = kit.arenas.upload_buffer() {
             kit.encoder.copy_buffer_to_texture(upload_source(buffer, offset, stride, 32), at(import, 0, 0), extent(64, 32));
         }
-        let map = [k.x as f32, k.y as f32, ss as f32, 0.0];
+        let map = [k.x as f32, k.y as f32, scale::factor(ss), 0.0];
         let (gpu, layout, pipe) = (kit.gpu, kit.blit_layout, kit.upload_pipe);
         let bind = group(gpu, layout, &[view_entry(0, import_view), view_entry(1, &scratch.view)]);
-        rect_pass(kit, view, s.size, pipe, map, &bind, left, top, 64u32.wrapping_mul(ss), 32u32.wrapping_mul(ss));
+        rect_pass(kit, view, s.size, pipe, map, &bind, left, top, right.wrapping_sub(left), bottom.wrapping_sub(top));
     }
 
     /// A draw sampling its own target (surface `index`, the command's constants `c`): the region
@@ -679,7 +852,7 @@ impl Surfaces {
         }
         let (x, y) = (c.tex_offset[0], c.tex_offset[1]);
         let (mut w, mut h) = (c.tex_size[0] as i32, c.tex_size[1] as i32);
-        let (sw, sh) = ((s.size[0] / ss) as i32, (s.size[1] / ss) as i32);
+        let (sw, sh) = (scale::gs(s.size[0], ss) as i32, scale::gs(s.size[1], ss) as i32);
         if x.wrapping_add(w) > sw {
             w = sw.wrapping_sub(x);
         }
@@ -691,16 +864,15 @@ impl Surfaces {
         if x < 0 || y < 0 {
             return None;
         }
-        if !self.scratch(kit, (x.wrapping_add(w) as u32).wrapping_mul(ss), (y.wrapping_add(h) as u32).wrapping_mul(ss)) {
+        if !self.scratch(kit, scale::px(x.wrapping_add(w), ss), scale::px(y.wrapping_add(h), ss)) {
             return None;
         }
         let s = &self.list[index];
         let scratch = self.scratch.as_ref().expect("scratch made");
         if w != 0 && h != 0 {
             if let Some(texture) = &s.texture {
-                let (bx, by) = ((x as u32).wrapping_mul(ss), (y as u32).wrapping_mul(ss));
-                copy_box(kit.encoder, texture, s.size, bx, by, &scratch.texture, self.scratch_size, bx, by,
-                         (w as u32).wrapping_mul(ss), (h as u32).wrapping_mul(ss));
+                let ((bx, bw), (by, bh)) = (scale::span(x, w, ss), scale::span(y, h, ss));
+                copy_box(kit.encoder, texture, s.size, bx, by, &scratch.texture, self.scratch_size, bx, by, bw, bh);
             }
         }
         out.self_copies += 1;
@@ -714,6 +886,7 @@ impl Surfaces {
             *s = Surface::default();
             self.grows.retain(|g| g.index != index);
         }
+        self.publish();
     }
 
     /// Surface `index`'s contents set to `bytes` (its size, rows unpadded: RGBA8, or for a Z
@@ -761,7 +934,7 @@ impl Surfaces {
                 pass.set_scissor_rect(0, 0, w, h);
                 pass.draw(0..3, 0..1);
             }
-            gpu.queue.submit([encoder.finish()]);
+            crate::startup::submit(&gpu.queue, [encoder.finish()]);
         }
         self.grows.retain(|g| g.index != index);
         Ok(())
@@ -791,7 +964,7 @@ impl Surfaces {
             from.aspect = wgpu::TextureAspect::DepthOnly;
         }
         encoder.copy_texture_to_buffer(from, upload_source(&buffer, 0, stride, h), extent(w, h));
-        gpu.queue.submit([encoder.finish()]);
+        crate::startup::submit(&gpu.queue, [encoder.finish()]);
         let status = std::sync::Arc::new(std::sync::Mutex::new(None));
         let done = status.clone();
         buffer.map_async(wgpu::MapMode::Read, .., move |r| *done.lock().unwrap_or_else(|p| p.into_inner()) = Some(r));

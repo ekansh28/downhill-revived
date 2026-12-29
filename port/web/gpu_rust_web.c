@@ -31,12 +31,43 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wasi/libc-environ.h>
+#include <time.h>
+#include <math.h>   /* NAN */
 #include "dhd_render.h"   /* -Iport/render/include */
+#include "dhd_render_ext.h"   /* dhdr_picture */
 #include "../gs/gpu_exact.inc"
 
 /* The reactor's own JSPI import: suspends until the read in flight has mapped. 1 = mapped, 0 = failed
    (never rejects; with nothing in flight it is 1 at once). */
 __attribute__((import_module("env"), import_name("web_gpu_await"))) int32_t web_gpu_await(void);
+
+/* PC SETTINGS' FPS & Ping (DHD_PERF_COUNTER): read at the first picture and when the page sets
+   it (web_env_changed), not for every picture. The browser shows no ping yet. -1: not read. */
+static int counter_on = -1;
+
+/* A picture setting's number (finding 275; as gpu_rust.c's), NaN when unset or no number. */
+static float picture_setting(const char *name)
+{
+    const char *v = getenv(name);
+    char *end = NULL;
+    double d = v ? strtod(v, &end) : 0;
+    return v && end != v ? (float)d : NAN;
+}
+
+/* The picture settings (Brightness, Contrast, Saturation, Gamma) are read with the counter. */
+static void counter_present(DhdrSurface *surface)
+{
+    struct timespec now;
+    if (counter_on < 0) {
+        const char *v = getenv("DHD_PERF_COUNTER");
+        counter_on = v && atoi(v) != 0;
+        dhdr_picture(picture_setting("DHD_BRIGHTNESS"), picture_setting("DHD_CONTRAST"), picture_setting("DHD_SATURATION"),
+                     picture_setting("DHD_GAMMA"));
+    }
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    dhdr_surface_counter(surface, counter_on, -1, -1, -1, now.tv_sec + now.tv_nsec * 1e-9);
+    dhdr_surface_present(surface);
+}
 
 /* The raster key passed to dhdr_exact_create; worker.js passes the same one to dhdr_web_init. */
 #define WEB_RASTER_FLAGS (DHDR_RASTER_EARLY_DEPTH | DHDR_RASTER_ADDRESS_SHIFT | DHDR_RASTER_EXCLUSIVE_WORD_STORE)
@@ -105,7 +136,15 @@ __attribute__((export_name("web_gpu_enable"))) int web_gpu_enable(void)
    is live, and libc reads it again here). */
 void web_gpu_reattach(void)
 {
-    static int native_tried;
+    static int native_tried, setting_read;
+    /* Native VU for the VU worker (vu1_mesh.inc), as host.c's settings load does natively: the
+       setting at the first gs_reset with or without a renderer (a headless run's forced
+       ":skip"), then the renderer, which says whether it can draw the meshes (gs_mesh_mode) */
+    if (!setting_read) {
+        setting_read = 1;
+        __wasilibc_deinitialize_environ();
+        gs_mesh_setting_read();
+    }
     if (!web) return;
     exact_attach(&gs, &web->e);
     if (web->native) { native_reattach(&gs, web); return; }
@@ -120,9 +159,10 @@ void web_gpu_reattach(void)
 uint64_t web_gs_mmio(unsigned addr);  /* host_graphics.c */
 
 /* The page changed a variable the native renderer follows while the game runs (PC SETTINGS >
-   Resolution, Scaling: DHD_SCALE, DHD_PRESENT_FILTER, DHD_ASPECT; worker.js, or graphics.js in the
-   threaded build, calls this between the reactor's calls). The next web_display reads the
-   environment again and applies them. */
+   Resolution, Scaling, Native VU: DHD_SCALE, DHD_PRESENT_FILTER, DHD_ASPECT, DHD_NATIVE_VU1;
+   worker.js, or graphics.js in the threaded build, calls this between the reactor's calls). The
+   next web_display reads the environment again and applies them (Native VU: the VU worker sees the
+   new gs_mesh_setting at its next batch). */
 static int env_changed;
 __attribute__((export_name("web_env_changed"))) void web_env_changed(void) { env_changed = 1; }
 
@@ -139,12 +179,13 @@ __attribute__((export_name("web_display"))) uint32_t web_display(void)
     if (!web) return 0;
     int changed = env_changed;
     env_changed = 0;
+    if (changed) __wasilibc_deinitialize_environ(), counter_on = -1, gs_mesh_setting_read();   /* Native VU: live */
     if (web->native) {
         /* the present options before this picture, a new scale after it (native_rescale) */
-        if (changed) { __wasilibc_deinitialize_environ(); web_native_present_options(g); }
+        if (changed) web_native_present_options(g);
         /* the field is drawn now (NATIVE_INLINE) and shown by the web_present that follows */
         width = 640; height = 448;
-        web_native_movie(g, NULL, 0, 0);
+        web_native_movie(g, NULL, 0, 0, 0);
         web_native_vsync(g, &width, &height, 0);
         if (changed) native_rescale(web->native);
         return web->native->present_pending ? width << 16 | height : 0;
@@ -172,16 +213,16 @@ __attribute__((export_name("web_present"))) int web_present(uint32_t canvas_w, u
         p->surface = NULL;
         return 0;
     }
-    if (r == 1) dhdr_surface_present(p->surface);
+    if (r == 1) counter_present(p->surface);
     return r;
 }
 
 /* Draws (the native renderer's when it runs), dispatches, readbacks and submits so far (the page's
-   status line); 4: the native renderer's resolution scale (0 in exact mode). */
+   status line); 4: resolution in quarters, so both workers can use integer counters (0 in exact mode). */
 __attribute__((export_name("web_gpu_stats"))) uint32_t web_gpu_stats(int which)
 {
     if (!web) return 0;
-    if (which == 4) return web->native ? web->native->scale : 0;
+    if (which == 4) return web->native ? native_scale_quarters(web->native->scale) : 0;
     if (which == 0 && web->native) return (uint32_t)web->native->stats.draws;
     const Exact *e = &web->e;
     return (uint32_t)(which == 0 ? e->draws : which == 1 ? e->dispatches : which == 2 ? e->reads : e->submits);

@@ -24,10 +24,14 @@ volatile int gs_native_view;
 double host_seconds(void) { return GetTickCount64()/1000.0; }
 double host_wall_seconds(void) { return host_seconds(); }
 void host_thread_name(const char *n) {(void)n;}
+void host_end_add(int stage, const char *name, void (*fn)(void)) { (void)stage; (void)name; atexit(fn); }  /* as atexit did */
 void host_putenv_s(const char *name, const char *value) {_putenv_s(name, value);}
-void pacing_handed(double *d,double *b) {*d=*b=0;}
-void pacing_present(double d,double b) {(void)d;(void)b;}
+void pacing_handed(double *d,double *b,double *h) {*d=*b=*h=0;}
+void pacing_present(double d,double b,double h) {(void)d;(void)b;(void)h;}
+void pacing_waited(double f,double t) {(void)f;(void)t;}
+void input_latency_presented(void) {}
 int host_widescreen_flat_limit(void) {return 1000;}
+int host_widescreen_card_drawn(void) {return 0;}
 double host_widescreen_aspect(void) {return 16.0/9;}
 /* The renderer's ReplaceDevice (native_init calls texpack_open with it): kept for the churn thread. */
 static const ReplaceDevice *replace_device;
@@ -35,12 +39,17 @@ int texpack_open(const ReplaceDevice *d,uint64_t m) {(void)m; replace_device = d
 int texpack_available(void) {return 0;}
 TexPackEntry *texpack_find(const Gs *g,unsigned c) {(void)g; (void)c; return NULL;}
 void *texpack_view(TexPackEntry *e,uint64_t f) {(void)e; (void)f; return NULL;}
+uint8_t *texpack_image(TexPackEntry *e,unsigned *w,unsigned *h) {(void)e; *w = *h = 0; return NULL;}
 void texpack_field(uint64_t f) {(void)f;}
 void texpack_report(void) {}
 int font_sharp_on(void) {return 0;}
+int font_sharp_active(void) {return 0;}
+int font_sharp_icon_style(void) {return 0;}
+int font_sharp_icon_style_latch(void) {return 0;}
 int font_sharp_match(uint64_t t) {(void)t; return 0;}
-void *font_sharp_view(const ReplaceDevice *d,const uint32_t *p,unsigned w,unsigned h,uint64_t k)
-{(void)d; (void)p; (void)w; (void)h; (void)k; return NULL;}
+void *font_sharp_view(const ReplaceDevice *d,const uint32_t *p,unsigned w,unsigned h,uint64_t k,
+                      const FontSharpPack *pk)
+{(void)d; (void)p; (void)w; (void)h; (void)k; (void)pk; return NULL;}
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,7 +66,7 @@ static int test_gpu_init(Gs *g)
     const char *ee = getenv("DHD_TEST_EE_MXCSR");
     unsigned csr = _mm_getcsr();
     if (ee && atoi(ee) == 1) _mm_setcsr((csr & 63u) | 0xFFC0u);
-    int ok = gs_gpu_init(g);
+    int ok = gs_gpu_init(g, NULL);
     _mm_setcsr(csr);
     return ok;
 }

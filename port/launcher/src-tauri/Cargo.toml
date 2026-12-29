@@ -14,6 +14,7 @@ name = "DownhillRevived"
 path = "src/main.rs"
 
 [build-dependencies]
+cc = "1"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
@@ -32,6 +33,12 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 dhd_settings = { path = "../../render/settings" }
 # the disc image's online check (its game files) and iso-check.txt: the game's own crate (port/render/disc)
 dhd_disc = { path = "../../render/disc" }
+
+[target.'cfg(windows)'.dependencies]
+# Same-volume temporary files for verified DLSS downloads and atomic replacement.
+tempfile = "3"
+# Identify older RTX cards before fetching the optional community FG runtime.
+windows = { version = "0.62", features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Gdi"] }
 
 # SIGTERM and SIGINT end the launcher cleanly (main.rs's quit_signals): the C library's sigaction
 [target.'cfg(unix)'.dependencies]

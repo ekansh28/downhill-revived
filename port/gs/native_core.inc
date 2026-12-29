@@ -43,13 +43,19 @@
 #include <math.h>
 #include <limits.h>
 #include "native_thread.h"  /* locks, the render thread, sleeps (SDL3; none in the browser) */
+#include "../host/host_end.h"  /* the render thread stops at the end of the process (finding 210) */
 #include "texpack.h"
 #include "font_sharp.h"
 #include "native_frontend.h"
+#include "gs_mesh.h"         /* translated VU1 mesh batches (native_mesh, finding 164) */
+#include "gs_strip.h"        /* the game's PACKED strips, read from the packet (native_strip, finding 197) */
+#include "perf_log.h"       /* the perf: lines' waits (finding 129; empty in the browser) */
+#include "native_scale.h"   /* scale codes: whole and fractional resolution scales (finding 287) */
 
 double host_wall_seconds(void); /* port/hle/host.c */
 
 enum { NATIVE_SURFACES = 48, NATIVE_TEXTURES = 4096, NATIVE_WATCH = 128, NATIVE_CONVERTS = 64 };
+enum { NATIVE_PALETTES = 512, NATIVE_PALETTE_PROBES = 8 };  /* a race goes round some 200 palettes a field */
 /* NATIVE_SCALE_MAX, the largest resolution scale (DHD_SCALE) the backend draws, is set by the
    backend (gpu_rust_native.inc, gpu_rust_web_native.inc) before it includes this file. */
 
@@ -67,12 +73,22 @@ typedef struct {
     int32_t tex_offset[2]; uint32_t tex_size[2];
     uint32_t wrap[4];
     uint32_t region[4];
+    /* A mesh draw (flag 4096, native_mesh), for native.wgsl's native_mesh_vertex: the draw offset
+       (GS 12.4 units), the largest Z and the Z scale; the loop's guard band (x, y and w offsets,
+       bound) and its fog (A, B, max). Zero for every other draw. */
+    float mesh_offset[4];
+    float mesh_clip[4];
+    float mesh_fog[4];
 } NativeConstants;
+enum { NATIVE_MESH = 4096, NATIVE_MESH_TWO_SIDED = 8192 };   /* constants.flags: a mesh draw (render.rs picks its
+                                                              pipeline), drawn without back-face culling */
+enum { NATIVE_AS_COLOUR = 16384 };   /* constants.flags: the pixel's colour is As (native.wgsl combine) */
 
 typedef struct {
     uint64_t key;
-    NATIVE_TEXTURE_GPU    /* texture and view; sharp: the game's font made sharp (font_sharp.c), or none */
+    NATIVE_TEXTURE_GPU    /* texture and view; sharp: the game's font made sharp, or with other button icons (font_sharp.c), or none */
     uint64_t used;        /* last field that drew with it */
+    uint32_t bytes;       /* its decoded pixels' bytes (native_decode), in texture_bytes */
     TexPackEntry *pack;   /* its replacement (texpack.c), once looked up (pack_checked) */
     int pack_checked;
 } NativeTexture;
@@ -126,6 +142,11 @@ typedef struct {
     NativeConvertConstants constants;
 } NativeConvert;
 
+/* A field's display_surface when PMODE has no read circuit on (after a GS reset, finding 160): the
+   picture is black, as the PS2 shows it (DhdrPicture.display_surface). -1: nothing to scan out,
+   the last picture stays. */
+#define NATIVE_DISPLAY_OFF (-2)
+
 typedef struct {
     NativeVertex *vertices;
     unsigned vertex_count, vertex_capacity;
@@ -135,20 +156,27 @@ typedef struct {
     unsigned command_count, command_capacity;
     NativeConvert *converts;
     unsigned convert_count, convert_capacity;
-    int display_surface;
+    int display_surface;             /* the displayed surface, -1 or NATIVE_DISPLAY_OFF */
     uint32_t display[12];
     uint32_t *movie;                 /* a movie's picture shown instead (gs_native_movie), when movie_on */
     unsigned movie_width, movie_height, movie_capacity;
+    unsigned movie_rows;             /* the rows of the movie's picture the movie fills, in its middle */
     int movie_on;
+#ifdef NATIVE_DLSS_CAMERA
+    DhdCamera camera;
+#endif
     uint64_t field;
     double time;                     /* host wall seconds at vsync */
-    double due, began;               /* when to present it (0: at once), when its pad was read (kernel.c) */
+    double due, began, handed;       /* when to present it (0: at once), when its pad was read, when the EE handed it on (kernel.c) */
+    double waiting_at;               /* when the GS worker had drawn it and began handing it to the render thread */
     NativeSegment *segments;         /* DHD_INTERP: the vertices of each GIF tag */
     unsigned segment_count, segment_capacity;
     int32_t *pair;                   /* DHD_INTERP: each segment's partner in the older field, or -1 */
     unsigned pair_capacity;
     unsigned path1;                  /* primitives VU1 drew (PATH1): 0 in a field of 2D only */
+    double output_aspect;             /* aspect of the game picture at handoff */
     unsigned flat_limit;             /* loading state at handoff, never read from the render thread */
+    int card_2d;                     /* the game drew its 2D unmapped, for a 4:3 card (host_widescreen_card_drawn) */
 } NativeFrame;
 
 /* Primitives that write Z buffer memory, for the exact probe answer: Z writes (zbp) and colour
@@ -205,11 +233,30 @@ typedef struct Native {
     float uv_scale[2];                /* FST: reciprocal GS texture dimensions, including 1/16 */
     float vertex_fog[256];            /* same rounded fog/255 values, shared by all vertices */
     int vertex_fog_ready, field_trace_on;
+    /* Two of the last triangle's vertices as native_set converted them (each with its own
+       colour): the ones a next strip (its second and third) or fan (its first and third) triangle
+       shares (finding 146). Good while conv_ok == conv_serial (native_state moves conv_serial)
+       and for the same offset and FST. */
+    GsVertex conv_gs[2];
+    /* native_palette: the 256 entries gs_palette converts for the last CPSM/CSA/TEXA, valid while
+       the CLUT's entries stay (clut_writes); digest16/256 mix the first 16 or all of them. */
+    struct { int valid, full; uint64_t writes, clut_key, texa, digest16, digest256; uint32_t entry[256]; } palette_memo;
+    /* native_palette_digest (finding 197): the digests of palettes met before, each found again by
+       the CLUT words it reads (palette_tags: a slot's tag, 0 when empty), and the last answer,
+       good while the CLUT's entries stay. */
+    uint32_t palette_tags[NATIVE_PALETTES];
+    struct { uint64_t texa, digest; uint32_t used; uint16_t count, cpsm; uint32_t words[256]; } palettes[NATIVE_PALETTES];
+    struct { int valid, full; uint64_t writes, clut_key, texa, digest; } palette_last;
+    NativeVertex conv[2];
+    int conv_fst;
+    uint64_t conv_offset;
+    unsigned conv_serial, conv_ok;
     /* Draws are indexed (dhdr_native_picture_indexed): a vertex a strip or fan shares with the
        previous triangle, and a quad's shared corners, are stored once. Off with DHD_INTERP (its
        mix pairs and moves vertices by their recorded order) and with DHD_NATIVE_INDEXED=0. */
     int indexed;
     int skip;                        /* the current state draws nothing */
+    int mesh_open;                   /* the open draw is a mesh draw (native_mesh): no GS primitive joins it */
     int box[4];                      /* pixels the open draw has touched */
     unsigned target_psm, depth_psm;
     int passes;                      /* AFAIL second pass needed */
@@ -228,6 +275,13 @@ typedef struct Native {
     uint8_t page_hash_valid[512];
     NativeTexture textures[NATIVE_TEXTURES];
     unsigned texture_count;
+    /* The decoded textures' bytes and what they may take before the oldest are freed
+       (native_texture_trim, finding 281): set from the device's memory (native_init), 0 none. */
+    uint64_t texture_bytes, texture_budget;
+    uint64_t texture_trims, texture_trimmed;
+    /* 1 + the field in which a routine trim could not get under its mark: what no queued field uses
+       is gone, and nothing gets older before the next field, so no further scan until then. */
+    uint64_t texture_trim_spent;
     int texpack;                       /* a texture pack is open (texpack.c) */
     int replace_on;                    /* replacements can be drawn (their samplers exist) */
     uint64_t replaced_draws;
@@ -267,12 +321,16 @@ typedef struct Native {
     unsigned pending_count, free_count;
     uint64_t handed, rendered;
     int quit, resize;
+    int thread_exited;               /* the render thread has left its loop for good (queue_lock; native_stop) */
     NativeWindow window;
     float aspect;  /* the picture's shape in the window (DHD_ASPECT): width/height, 0 stretched, -1 its pixels */
     float wide;    /* widescreen's shape, or 0: fields of 2D only (loading screens) are shown 4:3 */
     unsigned flat_fields;            /* full-screen 2D fields in a row, up to the one shown */
+    int card_shown;                  /* the last picture is a card: shown 4:3, the sides filled */
+    unsigned movie_rows;             /* the shown picture is a movie in these rows of its middle; 0: not a movie */
     /* DHD_SCALE: wide surfaces (frame and Z buffers) are drawn this many times larger; 0 until
-       "match window" has seen the window. Narrow ones (the shadow and its blur) stay at 1x. */
+       "match window" has seen the window. Narrow ones (the shadow and its blur) stay at 1x. Scale
+       codes (native_scale.h): 1.25x, 1.5x and 1.75x are fractional ones. */
     unsigned scale_setting, scale;
     NativeConvertConstants convert_scratch;
     uint32_t *picture;                 /* DHD_SCREENSHOT of an upscaled picture */
@@ -284,7 +342,7 @@ typedef struct Native {
     uint64_t segment_tags;           /* GIF tags seen when the open segment started */
     uint32_t segment_key;
     double interp_hz;
-    double present_due, present_began;  /* the picture being drawn (NativeFrame due, began) */
+    double present_due, present_began, present_handed;  /* the picture being drawn (NativeFrame due, began, handed) */
     NativeFrame *older, *newer;      /* held by the render thread */
     NativeVertex *mixed;
     unsigned mixed_capacity;
@@ -307,12 +365,15 @@ typedef struct Native {
 
 /* ---- backend: defined by the file that includes this one ---- */
 
-/* A decoded texture's GPU copy from w x h RGBA pixels, and its sharp font when sharp; 0 when it
-   failed (then nothing is left to release). GS worker. */
+/* A decoded texture's GPU copy from w x h RGBA pixels, and its sharp font when sharp (pack: the
+   pack's replacement of it, font_sharp_view's); 0 when it failed (then nothing is left to
+   release). GS worker. */
 static int native_texture_create(Native *n, NativeTexture *t, const uint32_t *pixels, unsigned w, unsigned h,
-                                 int sharp, uint64_t key);
+                                 int sharp, uint64_t key, TexPackEntry *pack);
 static void native_texture_release(NativeTexture *t);  /* all of it, any part may be missing */
-/* What a draw with this texture shows instead: its texture pack replacement, else its sharp font. */
+/* What a draw with this texture shows instead: its sharp font when it has one (with a pack's
+   replacement it has one only for the button icons, made from the pack's picture), else its
+   texture pack replacement. */
 static NativeView native_replacement_view(Native *n, NativeTexture *t);
 /* The surface's texture at its scale and at least want[] GS pixels, keeping what it holds. */
 static int native_surface_resources(Native *n, NativeSurface *s, const unsigned want[2]);
@@ -321,6 +382,9 @@ static void native_picture(Native *n, NativeFrame *f, const NativeVertex *vertic
 static void native_present(Native *n);  /* the last scanned-out picture again */
 /* The displayed picture (display_width x display_height) into pixels; 0 when there is none. */
 static int native_read_display(Native *n, uint32_t *pixels);
+/* GS pixels rect (x, y, w, h) of colour surface index into pixels (RGBA8, the mean of each pixel's
+   scaled texels), clipped to the texture: the clipped size in size; 0 when nothing was read. */
+static int native_read_surface(Native *n, int index, const uint32_t rect[4], uint32_t *pixels, uint32_t size[2]);
 static void native_present_options(Native *n);  /* the present filter; then native_aspect_options */
 
 /* ---- DHD_RSTAT: the render thread's per-picture budget (finding 108) ----
@@ -405,13 +469,17 @@ static int native_page_origin(const NativeSurface *s, unsigned page, int *x, int
     return 1;
 }
 
-/* Leaves at once: the exit report would wait on the render thread. */
-static void native_oom(const char *what)
+/* Leaves at once: the exit report would wait on the render thread. Before that one line with the
+   bytes asked (0: not known), the renderer's totals and the process's memory (finding 281). */
+static void native_oom_size(const char *what, size_t bytes)
 {
     fprintf(stderr, "gs native: out of memory (%s)\n", what);
     fflush(stderr);
+    dhdr_memory_report(what, (uint64_t)bytes);
     native_exit_now(1);
 }
+
+static void native_oom(const char *what) { native_oom_size(what, 0); }
 
 static NativeCommand *native_command(Native *n)
 {
@@ -419,7 +487,7 @@ static NativeCommand *native_command(Native *n)
     if (f->command_count == f->command_capacity) {
         unsigned capacity = f->command_capacity ? f->command_capacity * 2 : 4096;
         NativeCommand *grown = realloc(f->commands, capacity * sizeof *grown);
-        if (!grown) native_oom("commands");
+        if (!grown) native_oom_size("commands", (size_t)capacity * sizeof *grown);
         f->commands = grown; f->command_capacity = capacity;
     }
     NativeCommand *c = &f->commands[f->command_count++];
@@ -599,7 +667,151 @@ static uint64_t native_page_hash(Native *n, const Gs *g, unsigned page)
     return n->page_hash[page];
 }
 
-static NativeTexture *native_decode(Native *n, Gs *g, uint64_t tex0, unsigned w, unsigned h, uint64_t key)
+/* The palette of tex0 as gs_palette gives it, entry by entry (finding 148): the converted entries
+   depend on the CLUT's entries, CPSM, CSA and TEXA only, so they are kept until one changes. */
+static const uint32_t *native_palette(Native *n, const Gs *g, uint64_t tex0, int full)
+{
+    uint64_t clut_key = (tex0 >> 51 & 15) | (tex0 >> 56 & 31) << 4, texa = g->reg[GS_TEXA];   /* CPSM, CSA */
+    if (!n->palette_memo.valid || n->palette_memo.writes != g->clut_writes || n->palette_memo.clut_key != clut_key ||
+        n->palette_memo.texa != texa) {
+        uint64_t digest = 16;
+        for (unsigned i = 0; i < 16; i++) digest = native_mix(digest, n->palette_memo.entry[i] = gs_palette(g, tex0, i));
+        n->palette_memo.digest16 = digest;
+        n->palette_memo.valid = 1; n->palette_memo.full = 0; n->palette_memo.writes = g->clut_writes;
+        n->palette_memo.clut_key = clut_key; n->palette_memo.texa = texa;
+    }
+    if (full && !n->palette_memo.full) {  /* the other 240, for 8-bit textures (full: all 256 needed) */
+        uint64_t digest = 256;
+        for (unsigned i = 0; i < 16; i++) digest = native_mix(digest, n->palette_memo.entry[i]);
+        for (unsigned i = 16; i < 256; i++) digest = native_mix(digest, n->palette_memo.entry[i] = gs_palette(g, tex0, i));
+        n->palette_memo.digest256 = digest;
+        n->palette_memo.full = 1;
+    }
+    return n->palette_memo.entry;
+}
+
+/* The CLUT words gs_palette reads for the first `count` entries of tex0's palette, as it reads
+   them (before gs_color). */
+static void native_palette_words(const Gs *g, uint64_t tex0, unsigned count, uint32_t *words)
+{
+    unsigned cpsm = (unsigned)(tex0 >> 51) & 15, csa = (unsigned)(tex0 >> 56) & 31;
+    if (cpsm & 2) {
+        for (unsigned i = 0; i < count; i++) words[i] = g->clut[(csa * 16 + i) & 511];
+        return;
+    }
+    for (unsigned row = 0; row < count; row += 16) {
+        unsigned group = (csa & 15) * 16 + row;
+        const uint16_t *low = &g->clut[group > 240 ? 240 : group], *high = low + 256;
+        for (unsigned i = 0; i < 16; i++) words[row + i] = low[i] | (uint32_t)high[i] << 16;
+    }
+}
+
+/* The digest native_palette gives the 16 or 256 converted entries of tex0's palette: the texture
+   key's part. The converted entries follow from the CLUT words read, CPSM and TEXA, so a palette
+   met before has its digest kept beside those words and is not converted again. (The entries'
+   memo above holds one palette; the game alternates between textures, each with its own CLUT, and
+   comes back to every one of them the next field.) A palette not met before is converted by
+   native_palette as before. */
+static uint64_t native_palette_digest(Native *n, const Gs *g, uint64_t tex0, int full)
+{
+    uint64_t clut_key = (tex0 >> 51 & 15) | (tex0 >> 56 & 31) << 4, texa = g->reg[GS_TEXA];   /* CPSM, CSA */
+    if (n->palette_last.valid && n->palette_last.writes == g->clut_writes && n->palette_last.clut_key == clut_key &&
+        n->palette_last.texa == texa && n->palette_last.full == full)
+        return n->palette_last.digest;
+    unsigned count = full ? 256 : 16, cpsm = (unsigned)clut_key & 15;
+    uint32_t words[256] PS2_NO_AUTO_INIT, tag = 0;  /* written for every entry read */
+    native_palette_words(g, tex0, count, words);
+    for (unsigned i = 0; i < count; i++) tag += words[i] * (2 * i + 1);
+    tag = ((tag ^ (uint32_t)texa ^ (uint32_t)(texa >> 32) * 31 ^ count ^ cpsm << 12) * 0x9E3779B1u) | 1;
+    unsigned first = (tag >> 16) % NATIVE_PALETTES, slot = NATIVE_PALETTES;
+    for (unsigned probe = 0; probe < NATIVE_PALETTE_PROBES && slot == NATIVE_PALETTES; probe++) {
+        unsigned at = (first + probe) % NATIVE_PALETTES;
+        if (n->palette_tags[at] == tag && n->palettes[at].count == count && n->palettes[at].cpsm == cpsm &&
+            n->palettes[at].texa == texa && !memcmp(n->palettes[at].words, words, count * 4))
+            slot = at;
+    }
+    if (slot == NATIVE_PALETTES) {
+        /* not met, or pushed out: converted, and kept in an empty slot or the one used longest ago */
+        slot = first;
+        for (unsigned probe = 0; probe < NATIVE_PALETTE_PROBES && n->palette_tags[slot]; probe++) {
+            unsigned at = (first + probe) % NATIVE_PALETTES;
+            if (!n->palette_tags[at] || (int32_t)(n->palettes[at].used - n->palettes[slot].used) < 0) slot = at;
+        }
+        native_palette(n, g, tex0, full);
+        n->palette_tags[slot] = tag;
+        n->palettes[slot].texa = texa; n->palettes[slot].count = (uint16_t)count; n->palettes[slot].cpsm = (uint16_t)cpsm;
+        n->palettes[slot].digest = full ? n->palette_memo.digest256 : n->palette_memo.digest16;
+        memcpy(n->palettes[slot].words, words, count * 4);
+    }
+    n->palettes[slot].used = (uint32_t)n->field;
+    n->palette_last.valid = 1; n->palette_last.full = full; n->palette_last.writes = g->clut_writes;
+    n->palette_last.clut_key = clut_key; n->palette_last.texa = texa; n->palette_last.digest = n->palettes[slot].digest;
+    return n->palette_last.digest;
+}
+
+/* A texture's w x h pixels from GS memory as the GPU takes them (its palette's colours for an
+   indexed one); NULL without memory. */
+static uint32_t *native_decode_pixels(Native *n, Gs *g, uint64_t tex0, unsigned w, unsigned h)
+{
+    unsigned psm = (unsigned)(tex0 >> 20) & 63, tbp = (unsigned)tex0 & 0x3FFF, tbw = (unsigned)(tex0 >> 14) & 63;
+    uint32_t *pixels = malloc((size_t)w * h * 4), palette[256];
+    if (!pixels) return NULL;
+    int indexed = psm == GS_PSMT8 || psm == GS_PSMT4 || psm == GS_PSMT8H || psm == GS_PSMT4HL || psm == GS_PSMT4HH;
+    if (indexed) memcpy(palette, native_palette(n, g, tex0, 1), sizeof palette);
+    if (!tbw) tbw = 1;
+    for (unsigned y = 0; y < h; y++)
+        for (unsigned x = 0; x < w; x++) {
+            uint32_t v = gs_image_pixel(g->vram, psm, tbp, tbw, x, y);
+            pixels[y * w + x] = indexed ? palette[v & 255] : gs_color(v, psm, g->reg[GS_TEXA]);
+        }
+    return pixels;
+}
+
+/* A cached texture freed (its slot empty) and its bytes off texture_bytes. */
+static void native_texture_drop(Native *n, NativeTexture *t)
+{
+    if (t->gpu) n->texture_bytes -= t->bytes;
+    native_texture_release(t);
+    t->bytes = 0;
+}
+
+/* The decoded textures no queued or rendering field may use (drawn more than 8 fields ago, as
+   native_decode's own eviction), oldest first, freed until texture_bytes is at most `keep`
+   (finding 281: on a 3 GB iPhone every texture also takes the app's small address space, and
+   the cache's 4096 slots otherwise fill with every texture a session ever showed). 1 when it
+   freed any. The first trim and every 20th are logged. */
+static int native_texture_trim(Native *n, uint64_t keep)
+{
+    typedef struct { uint64_t used; unsigned slot; } Old;
+    Old *old = malloc(NATIVE_TEXTURES * sizeof *old);
+    if (!old) return 0;
+    unsigned count = 0;
+    for (unsigned i = 0; i < NATIVE_TEXTURES; i++) {
+        const NativeTexture *t = &n->textures[i];
+        if (t->gpu && t->used + 8 < n->field) old[count++] = (Old){t->used, i};
+    }
+    /* oldest first: a counting pass would do, but this runs once per many fields */
+    for (unsigned i = 1; i < count; i++) {
+        Old o = old[i];
+        unsigned j = i;
+        for (; j && old[j - 1].used > o.used; j--) old[j] = old[j - 1];
+        old[j] = o;
+    }
+    uint64_t before = n->texture_bytes;
+    unsigned freed = 0;
+    for (unsigned i = 0; i < count && n->texture_bytes > keep; i++, freed++)
+        native_texture_drop(n, &n->textures[old[i].slot]);
+    free(old);
+    if (freed && (n->texture_trims++ % 20) == 0)
+        fprintf(stderr, "gs native: field %llu: %u textures freed (%.1f of %.1f MiB, budget %.1f MiB), trim %llu, %llu freed in all\n",
+                (unsigned long long)n->field, freed, (before - n->texture_bytes) / 1048576.0, before / 1048576.0,
+                n->texture_budget / 1048576.0, (unsigned long long)n->texture_trims,
+                (unsigned long long)(n->texture_trimmed + freed));
+    n->texture_trimmed += freed;
+    return freed != 0;
+}
+
+static NativeTexture *native_decode(Native *n, Gs *g, unsigned ctxt, uint64_t tex0, unsigned w, unsigned h, uint64_t key)
 {
     unsigned slot = (unsigned)(key % NATIVE_TEXTURES);
     for (unsigned probe = 0; probe < 16; probe++) {
@@ -614,25 +826,34 @@ static NativeTexture *native_decode(Native *n, Gs *g, uint64_t tex0, unsigned w,
         if (t->used + 8 < n->field && (!victim || t->used < victim->used)) victim = t;
     }
     if (!victim) return NULL;
-    native_texture_release(victim);
-    unsigned psm = (unsigned)(tex0 >> 20) & 63, tbp = (unsigned)tex0 & 0x3FFF, tbw = (unsigned)(tex0 >> 14) & 63;
-    uint32_t *pixels = malloc((size_t)w * h * 4), palette[256];
+    native_texture_drop(n, victim);
+    uint32_t *pixels = native_decode_pixels(n, g, tex0, w, h);
     if (!pixels) return NULL;
+    unsigned psm = (unsigned)(tex0 >> 20) & 63;
     int indexed = psm == GS_PSMT8 || psm == GS_PSMT4 || psm == GS_PSMT8H || psm == GS_PSMT4HL || psm == GS_PSMT4HH;
-    if (indexed) for (unsigned i = 0; i < 256; i++) palette[i] = gs_palette(g, tex0, i);
-    if (!tbw) tbw = 1;
-    for (unsigned y = 0; y < h; y++)
-        for (unsigned x = 0; x < w; x++) {
-            uint32_t v = gs_image_pixel(g->vram, psm, tbp, tbw, x, y);
-            pixels[y * w + x] = indexed ? palette[v & 255] : gs_color(v, psm, g->reg[GS_TEXA]);
-        }
-    /* The text engine's font, made sharp for high resolutions (dhd.ini font, finding 058). */
-    int sharp = indexed && n->replace_on && font_sharp_on() && font_sharp_match(tex0);
-    int made = native_texture_create(n, victim, pixels, w, h, sharp, key);
+    /* The text engine's font, made sharp for high resolutions (dhd.ini font, finding 058), or with
+       other button icons: over a pack's replacement of it when there is one (finding 200), so its
+       replacement is looked up here. */
+    int sharp = indexed && n->replace_on && font_sharp_active() && font_sharp_match(tex0);
+    TexPackEntry *pack = sharp && n->texpack ? texpack_find(g, ctxt) : NULL;
+    int made = native_texture_create(n, victim, pixels, w, h, sharp, key, pack);
     free(pixels);
-    if (!made) return NULL;
+    if (!made) {
+        /* A full device (finding 281): free what no queued field uses and try once more. */
+        if (!n->texture_bytes || !native_texture_trim(n, n->texture_bytes / 2)) return NULL;
+        if (!(pixels = native_decode_pixels(n, g, tex0, w, h))) return NULL;
+        made = native_texture_create(n, victim, pixels, w, h, sharp, key, pack);
+        free(pixels);
+        if (!made) return NULL;
+    }
     victim->key = key; victim->used = n->field;
-    victim->pack = NULL; victim->pack_checked = 0;
+    victim->bytes = w * h * 4;
+    n->texture_bytes += victim->bytes;
+    if (n->texture_budget && n->texture_bytes > n->texture_budget && n->texture_trim_spent != n->field + 1) {
+        native_texture_trim(n, n->texture_budget / 4 * 3);
+        if (n->texture_bytes > n->texture_budget / 4 * 3) n->texture_trim_spent = n->field + 1;
+    }
+    victim->pack = pack; victim->pack_checked = sharp && n->texpack;
     n->stats.decoded++; n->stats.decoded_texels += (uint64_t)w * h;
     return victim;
 }
@@ -659,7 +880,7 @@ static int native_page_source(Native *n, Gs *g, unsigned page, unsigned psm)
    read as a 4-bit texture (the haze), part of a texture page drawn over (the loading screen). The
    GPU rebuilds it just before the draw: the CPU copy decoded as usual, with the drawn pages read
    from their surfaces (native.wgsl's native_convert). */
-static int native_convert_texture(Native *n, Gs *g, uint64_t tex0, unsigned w, unsigned h, const uint32_t pages[16],
+static int native_convert_texture(Native *n, Gs *g, unsigned ctxt, uint64_t tex0, unsigned w, unsigned h, const uint32_t pages[16],
                                   uint64_t key, NativeCommand *c)
 {
     unsigned psm = (unsigned)(tex0 >> 20) & 63, tbp = (unsigned)tex0 & 0x3FFF, tbw = (unsigned)(tex0 >> 14) & 63;
@@ -692,13 +913,13 @@ static int native_convert_texture(Native *n, Gs *g, uint64_t tex0, unsigned w, u
         v->constants.pages[p] = (uint8_t)(1 + slot);
     }
     if (!slots) return 0;
-    v->base = native_decode(n, g, tex0, w, h, key);
+    v->base = native_decode(n, g, ctxt, tex0, w, h, key);
     uint64_t texa = g->reg[GS_TEXA];
     v->constants.tex[0] = psm; v->constants.tex[1] = tbp; v->constants.tex[2] = tbw;
     v->constants.size[0] = w; v->constants.size[1] = h;
     v->constants.size[2] = (uint32_t)texa; v->constants.size[3] = (uint32_t)(texa >> 32);
     if (gs_bits_per_pixel(psm) <= 8)
-        for (unsigned i = 0; i < 256; i++) v->constants.palette[i] = gs_palette(g, tex0, i);
+        memcpy(v->constants.palette, native_palette(n, g, tex0, 1), sizeof v->constants.palette);
     if (n->texlog)
         for (unsigned i = 0; i < slots; i++) {
             const NativeSurface *s = &n->surfaces[v->surface[i]];
@@ -712,7 +933,8 @@ static int native_convert_texture(Native *n, Gs *g, uint64_t tex0, unsigned w, u
 }
 
 /* A texture pack's replacement for a decoded texture (texpack.c): looked up once per decode,
-   drawn once its loader has it. Else the sharp font (font_sharp.c), so a pack's own font wins.
+   drawn once its loader has it. Or the sharp font (font_sharp.c): a pack's own font wins, unless
+   other button icons are chosen, when the copy is the pack's font with them (finding 200).
    Region repeat (an address mask) stays the original's. */
 static void native_replace(Native *n, Gs *g, unsigned ctxt, NativeCommand *c)
 {
@@ -760,6 +982,8 @@ static void native_texture(Native *n, Gs *g, unsigned ctxt, NativeCommand *c)
     uint32_t pages[16] = {0};
     gs_mark_pages(pages, psm, tbp, tbw ? tbw : 1, 0, 0, w - 1, h - 1);
     uint64_t key = native_mix(native_mix(tex0 & 0x7FFFFFFFFFFull, (uint64_t)w << 32 | h), psm == GS_PSMCT24 || psm_wide(psm) ? g->reg[GS_TEXA] : 0);
+    /* the menus' font: its copy has the button icons chosen now (button_icons.c) */
+    if (psm == GS_PSMT4HL) key = native_mix(key, (uint64_t)font_sharp_icon_style_latch());
     unsigned gpu_pages = 0, gpu_page = 0;
     /* Visit set pages in the same ascending order as the key's original scan.
        Most textures touch only a handful of the 512 GS pages. */
@@ -770,19 +994,19 @@ static void native_texture(Native *n, Gs *g, unsigned ctxt, NativeCommand *c)
             if (native_owner(n, g, p) >= 0 && !gpu_pages++) gpu_page = p;
         }
     if (psm == GS_PSMT8 || psm == GS_PSMT4 || psm == GS_PSMT8H || psm == GS_PSMT4HL || psm == GS_PSMT4HH) {
-        unsigned entries = psm == GS_PSMT8 || psm == GS_PSMT8H ? 256 : 16;
-        for (unsigned i = 0; i < entries; i++) key = native_mix(key, gs_palette(g, tex0, i));
+        /* the digest of the 16 or 256 converted entries (native_palette, finding 148) */
+        key = native_mix(key, native_palette_digest(n, g, tex0, psm == GS_PSMT8 || psm == GS_PSMT8H));
     }
     if (gpu_pages) {
         /* The menus' font lives in a depth buffer's top bytes; the sharp one is drawn from the
            CPU copy, which holds the font as the game uploaded it. */
-        if (n->replace_on && font_sharp_on() && font_sharp_match(tex0)) {
-            c->texture = native_decode(n, g, tex0, w, h, key);
-            if (c->texture && c->texture->sharp) native_replace(n, g, ctxt, c);
+        if (n->replace_on && font_sharp_active() && font_sharp_match(tex0)) {
+            c->texture = native_decode(n, g, ctxt, tex0, w, h, key);
+            if (c->texture && (c->texture->sharp || c->texture->pack)) native_replace(n, g, ctxt, c);
             if (c->replacement) return;
             c->texture = NULL;
         }
-        if (native_convert_texture(n, g, tex0, w, h, pages, key, c)) return;
+        if (native_convert_texture(n, g, ctxt, tex0, w, h, pages, key, c)) return;
         /* Drawn over, but the CPU copy holds it (a Z24 buffer's top byte), or out of reach. */
         if (owner >= 0) {
             const NativeSurface *s = &n->surfaces[owner];
@@ -799,7 +1023,7 @@ static void native_texture(Native *n, Gs *g, unsigned ctxt, NativeCommand *c)
             fprintf(n->texlog, "%llu,gpu_pages,%u,%u,%u,%u,%u,%u,%u,,,\n", (unsigned long long)n->field, gpu_pages, psm, tbp,
                     tbw, w, h, gpu_page);
     }
-    c->texture = native_decode(n, g, tex0, w, h, key);
+    c->texture = native_decode(n, g, ctxt, tex0, w, h, key);
     if (c->texture && (n->texpack || c->texture->sharp)) native_replace(n, g, ctxt, c);
     if (!c->texture) {
         k->flags &= ~1u;
@@ -810,7 +1034,8 @@ static void native_texture(Native *n, Gs *g, unsigned ctxt, NativeCommand *c)
 
 /* ---- GS state to draw state ---- */
 
-enum { BLEND_ZERO = 1, BLEND_ONE = 2, BLEND_SA = 5, BLEND_ISA = 6, BLEND_DA = 7, BLEND_IDA = 8, BLEND_F = 14, BLEND_IF = 15 };
+enum { BLEND_ZERO = 1, BLEND_ONE = 2, BLEND_SA = 5, BLEND_ISA = 6, BLEND_DA = 7, BLEND_IDA = 8, BLEND_DC = 9, BLEND_F = 14,
+       BLEND_IF = 15 };
 
 /* GS blending ((A - B) * C >> 7) + D per colour, as factors of Cs and Cd: m * C + k. */
 static uint32_t native_blend(Native *n, uint64_t alpha)
@@ -834,6 +1059,8 @@ static uint32_t native_blend(Native *n, uint64_t alpha)
     return 1 | factor[0] << 1 | factor[1] << 6 | op << 11;
 }
 
+static uint64_t native_offset(const Gs *g, unsigned ctxt);
+
 static void native_state(Native *n, Gs *g, unsigned prim, unsigned ctxt)
 {
     /* Initialize on the GS worker, in the same host FP mode as native_set.
@@ -842,6 +1069,7 @@ static void native_state(Native *n, Gs *g, unsigned prim, unsigned ctxt)
         for (unsigned i = 0; i < 256; i++) n->vertex_fog[i] = (float)i / 255.0f;
         n->vertex_fog_ready = 1;
     }
+    n->conv_serial++;  /* zmax, zscale and uv_scale may change below */
     NativeCommand *c = &n->current;
     uint64_t frame = g->reg[GS_FRAME_1 + ctxt], zbuf = g->reg[GS_ZBUF_1 + ctxt], test = g->reg[GS_TEST_1 + ctxt];
     uint64_t scissor = g->reg[GS_SCISSOR_1 + ctxt];
@@ -880,7 +1108,16 @@ static void native_state(Native *n, Gs *g, unsigned prim, unsigned ctxt)
     n->zscale = zpsm == GS_PSMZ32 ? (float)(1.0 / 4294967296.0) : (zpsm & 7) == 1 ? 1.0f / 16777216 : 1.0f / 65536;
     NativeConstants *k = &c->constants;
     k->target[0] = k->target[1] = 2048;
-    if ((prim & 7) == 6) k->flags |= 1024;   /* a sprite: whole pixels when upscaled */
+#ifdef NATIVE_DLSS_CAMERA
+    /* Keep the same XYOFFSET as a mesh for the projection centre even if
+       Native VU is off. Only the display projection needs this on regular draws. */
+    if (n->exact_probe == 1 && ztst >= 2) {
+        uint64_t xy = native_offset(g, ctxt);
+        k->mesh_offset[0] = (float)(xy & 65535);
+        k->mesh_offset[1] = (float)(xy >> 32 & 65535);
+    }
+#endif
+    if ((prim & 7) == 6) k->flags |= 1024;   /* a sprite: snap only nearest-filtered draws when upscaled (finding 196) */
     if (prim & 16) native_texture(n, g, ctxt, c);
     /* GS dimensions are powers of two (native_texture); a missing texture uses 1.
        Scaling by their reciprocal is exact, including the fixed-point UV shift. */
@@ -894,7 +1131,16 @@ static void native_state(Native *n, Gs *g, unsigned prim, unsigned ctxt)
         k->fog[0] = (float)(fog & 255); k->fog[1] = (float)(fog >> 8 & 255); k->fog[2] = (float)(fog >> 16 & 255);
     }
     if (test >> 14 & 1) n->stats.date_ignored++;
-    c->blend_key = prim & 64 ? native_blend(n, g->reg[GS_ALPHA_1 + ctxt]) : 0;
+    /* (Cd - 0) * As + Cd, Cd * (1 + As): no blend factor is 1 + As, so the shader gives As as its
+       colour and the blend takes it times Cd, plus Cd (the bike shop's spotlight over the banner,
+       finding 276; native_blend made it Cd, the light gone). As stops at 128 here, as a factor
+       does at 1. */
+    if (prim & 64 && (g->reg[GS_ALPHA_1 + ctxt] & 0xFF) == (1 | 2 << 2 | 0 << 4 | 1 << 6)) {
+        c->blend_key = 1 | BLEND_DC << 1 | BLEND_ONE << 6 | 1 << 11;
+        k->flags |= NATIVE_AS_COLOUR;
+    } else {
+        c->blend_key = prim & 64 ? native_blend(n, g->reg[GS_ALPHA_1 + ctxt]) : 0;
+    }
     c->blend_fix = (uint32_t)(g->reg[GS_ALPHA_1 + ctxt] >> 32) & 255;
     /* Cs * As + Cd (or + 0): As reaches 2 on the GS but a blend factor stops at 1, so the shader
        premultiplies and the blend takes Cs as it is (sun halos and glows). */
@@ -929,7 +1175,7 @@ static void native_reserve(NativeFrame *f, unsigned more)
     unsigned capacity = f->vertex_capacity ? f->vertex_capacity * 2 : 1 << 16;
     while (capacity < f->vertex_count + more) capacity *= 2;
     NativeVertex *grown = realloc(f->vertices, capacity * sizeof *grown);
-    if (!grown) native_oom("vertices");
+    if (!grown) native_oom_size("vertices", (size_t)capacity * sizeof *grown);
     f->vertices = grown; f->vertex_capacity = capacity;
 }
 
@@ -939,7 +1185,7 @@ static void native_reserve_indices(NativeFrame *f, unsigned more)
     unsigned capacity = f->index_capacity ? f->index_capacity * 2 : 1 << 16;
     while (capacity < f->index_count + more) capacity *= 2;
     uint32_t *grown = realloc(f->indices, capacity * sizeof *grown);
-    if (!grown) native_oom("indices");
+    if (!grown) native_oom_size("indices", (size_t)capacity * sizeof *grown);
     f->indices = grown; f->index_capacity = capacity;
 }
 
@@ -1104,6 +1350,21 @@ static FILE *native_field_trace(const char *kind)
     return *kind == 'd' ? draws : registers;
 }
 
+/* The draw offset native_record converts with. The game alternates OFY by 8/16 of a framebuffer
+   line in INT+FFMD mode. Scanout line-doubles to progressive output; retaining that field
+   displacement makes the whole scene bob, and sprite rounding can turn it into a full line.
+   Remove only the half-line component on screen-sized targets, before rounding. Small offscreen
+   targets (shadows/blur) keep their own coordinates. This local offset never reaches the exact
+   GS rasterizer, probe replay or EE readbacks. */
+static uint64_t native_offset(const Gs *g, unsigned ctxt)
+{
+    uint64_t offset = g->reg[GS_XYOFFSET_1 + ctxt];
+    if ((offset >> 32 & 15) == 8 && (g->privileged[GS_SMODE2 / 16] & 3) == 3 &&
+        (g->reg[GS_FRAME_1 + ctxt] >> 16 & 63) >= 8)
+        offset -= UINT64_C(8) << 32;
+    return offset;
+}
+
 static void native_record(Native *n, Gs *g, unsigned type, const GsVertex *v, unsigned count, unsigned prim, unsigned ctxt)
 {
     FILE *trace = n->field_trace_on ? native_field_trace("draws") : NULL;
@@ -1117,39 +1378,55 @@ static void native_record(Native *n, Gs *g, unsigned type, const GsVertex *v, un
     }
     n->recording->path1 += g->source_path == 1;
     if (n->state_version != g->state_version || n->state_ctxt != ctxt || n->state_prim != prim ||
-        ((prim & 16) && n->written != g->pixels_written) || !n->current_valid) {
+        ((prim & 16) && n->written != g->pixels_written) || !n->current_valid || n->mesh_open) {
         native_close(n, g);
         native_state(n, g, prim, ctxt);
         n->state_version = g->state_version; n->state_ctxt = ctxt; n->state_prim = prim;
         n->written = g->pixels_written;
+        n->mesh_open = 0;
         if (n->skip) return;
         native_open(n);
     }
     if (n->skip) return;
     NativeFrame *f = n->recording;
-    uint64_t offset = g->reg[GS_XYOFFSET_1 + ctxt];
-    /* The game alternates OFY by 8/16 of a framebuffer line in INT+FFMD mode.
-       Scanout line-doubles to progressive output; retaining that field displacement
-       makes the whole scene bob, and sprite rounding can turn it into a full line.
-       Remove only the half-line component on screen-sized targets, before rounding.
-       Small offscreen targets (shadows/blur) keep their own coordinates. This local
-       offset never reaches the exact GS rasterizer, probe replay or EE readbacks. */
-    if ((offset >> 32 & 15) == 8 && (g->privileged[GS_SMODE2 / 16] & 3) == 3 &&
-        (g->reg[GS_FRAME_1 + ctxt] >> 16 & 63) >= 8)
-        offset -= UINT64_C(8) << 32;
+    uint64_t offset = native_offset(g, ctxt);
     int fst = prim >> 8 & 1, flat = !(prim >> 3 & 1);
     float x[3], y[3];
+    int px[3], py[3];
     int left = n->box[0], top = n->box[1], right = n->box[2], bottom = n->box[3];
+    /* A triangle's vertices are converted here. A strip's first two are the last triangle's last
+       two, a fan's its first and last: those take the last triangle's conversion when their
+       registers are the same bytes (native_set is a function of them, the offset, FST and the
+       state's scales), so most strip vertices are converted once, not three times. */
+    int triangle = type >= 3 && type <= 5 && count == 3;
+    NativeVertex t[3];
+    unsigned reused = 0;
+    if (triangle && (type == 4 || type == 5) && n->conv_ok == n->conv_serial && n->conv_offset == offset &&
+        n->conv_fst == fst) {
+        if (!memcmp(&v[0], &n->conv_gs[0], sizeof *v)) t[0] = n->conv[0], reused |= 1;
+        if (!memcmp(&v[1], &n->conv_gs[1], sizeof *v)) t[1] = n->conv[1], reused |= 2;
+    }
+    /* * 0.0625f: the same value as / 16.0f (a power of two), without a divide a vertex (finding 146) */
     for (unsigned i = 0; i < count; i++) {
-        x[i] = (float)((int)v[i].x - (int)(offset & 65535)) / 16.0f + 0.5f;
-        y[i] = (float)((int)v[i].y - (int)(offset >> 32 & 65535)) / 16.0f + 0.5f;
-        int px = (int)x[i], py = (int)y[i];
-        if (px - 1 < left) left = px - 1;
-        if (py - 1 < top) top = py - 1;
-        if (px + 1 > right) right = px + 1;
-        if (py + 1 > bottom) bottom = py + 1;
+        if (!(reused >> i & 1)) {
+            x[i] = (float)((int)v[i].x - (int)(offset & 65535)) * 0.0625f + 0.5f;
+            y[i] = (float)((int)v[i].y - (int)(offset >> 32 & 65535)) * 0.0625f + 0.5f;
+            px[i] = (int)x[i], py[i] = (int)y[i];
+            if (triangle) native_set(&t[i], &v[i], &v[i], n, fst, x[i], y[i]);
+        } else px[i] = (int)t[i].x, py[i] = (int)t[i].y;   /* native_set keeps x and y */
+        if (px[i] - 1 < left) left = px[i] - 1;
+        if (py[i] - 1 < top) top = py[i] - 1;
+        if (px[i] + 1 > right) right = px[i] + 1;
+        if (py[i] + 1 > bottom) bottom = py[i] + 1;
     }
     n->box[0] = left; n->box[1] = top; n->box[2] = right; n->box[3] = bottom;
+    if (triangle) {
+        unsigned shared = type == 5 ? 0 : 1;   /* a fan keeps its first vertex, a strip its second */
+        n->conv_gs[0] = v[shared]; n->conv[0] = t[shared];
+        n->conv_gs[1] = v[2]; n->conv[1] = t[2];
+        n->conv_offset = offset; n->conv_fst = fst; n->conv_ok = n->conv_serial;
+        if (flat) t[0].rgba = t[1].rgba = t[2].rgba;   /* flat: the last vertex's colour */
+    }
     const GsVertex *last = &v[count - 1];
     native_reserve(f, 6);
     if (n->indexed) native_reserve_indices(f, 6);
@@ -1167,13 +1444,10 @@ static void native_record(Native *n, Gs *g, unsigned type, const GsVertex *v, un
         }
     }
     NativeVertex *o = &f->vertices[f->vertex_count];
-    if (type >= 3 && type <= 5 && count == 3) {
-        if (n->indexed) {
-            NativeVertex t[3];
-            for (unsigned i = 0; i < 3; i++) native_set(&t[i], &v[i], flat ? last : &v[i], n, fst, x[i], y[i]);
-            native_triangle_indexed(f, type, t);
-        } else {
-            for (unsigned i = 0; i < 3; i++) native_set(&o[i], &v[i], flat ? last : &v[i], n, fst, x[i], y[i]);
+    if (triangle) {
+        if (n->indexed) native_triangle_indexed(f, type, t);
+        else {
+            memcpy(o, t, sizeof t);
             f->vertex_count += 3;
         }
     } else if (type == 6 && count == 2) {
@@ -1777,6 +2051,64 @@ static void native_stage_pages(Gs *g, const uint32_t want[16], uint32_t staged[1
     stage_pages(g, want, staged);
 }
 
+/* gs.c's read_image: a local-to-host read of colour pages a native surface drew (finding 250;
+   Poster Maker reads its 512 x 224 frame back, func_0019C220, and its preview and saved poster are
+   that picture). The native renderer draws only on the GPU, so GS memory never held those pixels
+   (issue #102: a black poster). The pictures handed so far are drawn first (as native_picture_read
+   waits for them), then the surface's pixels (each the mean of its scaled texels) are written into
+   GS memory, which the transfer packs: so the read sees what the screen showed. Reads in another
+   layout than the surface's, pages no colour surface owns, and DHD_EXACT_PROBE runs (the exact
+   device answers there) keep GS memory as it is. */
+static void native_colour_read(Gs *g)
+{
+    NativeExact *gpu = g->backend;
+    Native *n = gpu->native;
+    uint64_t blt = g->reg[GS_BITBLTBUF], pos = g->reg[GS_TRXPOS], size = g->reg[GS_TRXREG];
+    unsigned psm = (unsigned)(blt >> 24) & 63, sbp = (unsigned)blt & 0x3FFF, sbw = (unsigned)(blt >> 16) & 63;
+    unsigned x0 = (unsigned)pos & 2047, y0 = (unsigned)(pos >> 16) & 2047;
+    unsigned w = (unsigned)size & 4095, h = (unsigned)(size >> 32) & 4095;
+    if (n->exact_probe || !psm_color(psm) || sbp % 32 || !w || !h) return;
+    n->stats.color_reads++;
+    int index = native_owner(n, g, sbp / 32), ox, oy;
+    const NativeSurface *s = index >= 0 ? &n->surfaces[index] : NULL;
+    if (!s || s->depth || s->bw != (sbw ? sbw : 1) || s->wide != psm_wide(psm) || !native_page_origin(s, sbp / 32, &ox, &oy))
+        return;
+    native_close(n, g);  /* the pending draw into the recording */
+    unsigned drawn = 0;  /* this field's commands into the surface: not on the GPU yet, so not read */
+    for (unsigned i = 0; i < n->recording->command_count; i++)
+        drawn += n->recording->commands[i].target == index;
+    uint32_t *pixels = malloc((size_t)w * h * 4), got[2] = {0, 0};
+    if (!pixels) native_oom("colour read");
+    native_mutex_lock(&n->queue_lock);
+    while (n->rendered < n->handed) native_cond_wait(&n->queue_changed, &n->queue_lock);
+    native_mutex_unlock(&n->queue_lock);
+    const uint32_t rect[4] = {(uint32_t)ox + x0, (uint32_t)oy + y0, w, h};
+    native_mutex_lock(&n->context_lock);
+    int ok = native_read_surface(n, index, rect, pixels, got);
+    native_mutex_unlock(&n->context_lock);
+    static unsigned logged;
+    if (logged < 8) {
+        logged++;
+        fprintf(stderr, "gs native: colour read field %llu psm %#x bp %#x bw %u %u,%u %ux%u from surface %d: %s %ux%u"
+                "%s\n", (unsigned long long)n->field, psm, sbp, sbw, x0, y0, w, h, index, ok ? "read" : "nothing read",
+                got[0], got[1], drawn ? " (this field's draws into it are not in it)" : "");
+    }
+    for (unsigned y = 0; ok && y < got[1]; y++)
+        for (unsigned x = 0; x < got[0]; x++) {
+            uint32_t v = pixels[y * got[0] + x];
+            uint32_t at = gs_pixel_address(psm, sbp, sbw, (x0 + x) & 2047, (y0 + y) & 2047);
+            uint32_t *word = &g->vram[(at / 32) & (GS_VRAM_SIZE / 4 - 1)];
+            if (psm == GS_PSMCT32) *word = v;
+            else if (psm == GS_PSMCT24) *word = (*word & 0xFF000000u) | (v & 0xFFFFFFu);
+            else {  /* 16 bits: 5:5:5 and the alpha bit, as a 16-bit draw leaves it (native_import_page's TEXA) */
+                uint32_t c = (v >> 3 & 0x1F) | (v >> 11 & 0x1F) << 5 | (v >> 19 & 0x1F) << 10 | (v >> 24 >= 0x40) << 15;
+                unsigned shift = at & 16;
+                *word = (*word & ~(0xFFFFu << shift)) | c << shift;
+            }
+        }
+    free(pixels);
+}
+
 /* ---- GS hooks ---- */
 
 static void native_draw(Gs *g, unsigned type, const GsVertex *v, unsigned count)
@@ -1787,7 +2119,342 @@ static void native_draw(Gs *g, unsigned type, const GsVertex *v, unsigned count)
                     ((g->reg[GS_PRMODECONT] & 1 ? g->reg[GS_PRIM] : g->reg[GS_PRMODE]) & 0x7F8));
     unsigned ctxt = prim >> 9 & 1;
     native_exact(n, g, type, v, count, prim, ctxt);
+    if (gs_vu_shadow) return;   /* a shadow batch's packet: its mesh item draws it (native_mesh) */
     native_record(n, g, type, v, count, prim, ctxt);
+    n->stats.draws++;
+}
+
+/* gs.c's strips (draw_strip, finding 146): the drawn triangles of list, as native_draw would draw
+   each in turn. The first goes through native_draw (it may change the state). The state then
+   holds for the rest (gs.c writes only vertex registers in a strip; native_exact without the
+   exact probe only notes the Z buffer's width, the same for each, and with it runs for each
+   triangle before its record, as in native_draw), so each later vertex is converted once and
+   each triangle recorded as native_record records it: the same box, vertices, indices, counts
+   and conversion cache. With a per-primitive diagnostic (the field trace, interpolation's
+   segments) or a state that draws nothing, every triangle goes through native_draw. */
+static void native_draw_strip(Gs *g, unsigned type, const GsVertex *list, unsigned count, const uint8_t *drawn)
+{
+    NativeExact *gpu = g->backend;
+    Native *n = gpu->native;
+    unsigned end = count - 2, i = 0;   /* triangle k is list[k..k+2], k < end */
+    while (i < end && !drawn[i]) i++;
+    if (i == end) return;
+    if (gs_vu_shadow) {   /* a shadow batch's packet: the exact path only (native_draw) */
+        for (; i < end; i++) if (drawn[i]) native_draw(g, type, &list[i], 3);
+        return;
+    }
+    native_draw(g, type, &list[i], 3);
+    unsigned prim = (unsigned)((g->reg[GS_PRIM] & 7) |
+                    ((g->reg[GS_PRMODECONT] & 1 ? g->reg[GS_PRIM] : g->reg[GS_PRMODE]) & 0x7F8));
+    unsigned ctxt = prim >> 9 & 1;
+    if (n->interp || n->field_trace_on || n->skip || !n->current_valid ||
+        n->state_version != g->state_version || n->state_ctxt != ctxt || n->state_prim != prim ||
+        ((prim & 16) && n->written != g->pixels_written) || type != 4) {
+        for (i++; i < end; i++) if (drawn[i]) native_draw(g, type, &list[i], 3);
+        return;
+    }
+    NativeFrame *f = n->recording;
+    uint64_t offset = native_offset(g, ctxt);
+    int fst = prim >> 8 & 1, flat = !(prim >> 3 & 1);
+    int left = n->box[0], top = n->box[1], right = n->box[2], bottom = n->box[3];
+    native_reserve(f, 3 * (end - i));
+    if (n->indexed) native_reserve_indices(f, 3 * (end - i));
+    /* the window of converted vertices: c[k % 3] is list[k]'s, with its pixel */
+    NativeVertex c[3];
+    int cx[3], cy[3];
+    for (unsigned k = i + 1; k < i + 3; k++) {
+        float x = (float)((int)list[k].x - (int)(offset & 65535)) * 0.0625f + 0.5f;
+        float y = (float)((int)list[k].y - (int)(offset >> 32 & 65535)) * 0.0625f + 0.5f;
+        cx[k % 3] = (int)x, cy[k % 3] = (int)y;
+        native_set(&c[k % 3], &list[k], &list[k], n, fst, x, y);
+    }
+    unsigned recorded = 0, last = UINT32_MAX;   /* last: the latest triangle recorded in this loop */
+    for (unsigned k = i + 1; k < end; k++) {
+        unsigned a = k % 3, b = (k + 1) % 3, d = (k + 2) % 3;
+        float x = (float)((int)list[k + 2].x - (int)(offset & 65535)) * 0.0625f + 0.5f;
+        float y = (float)((int)list[k + 2].y - (int)(offset >> 32 & 65535)) * 0.0625f + 0.5f;
+        cx[d] = (int)x, cy[d] = (int)y;
+        native_set(&c[d], &list[k + 2], &list[k + 2], n, fst, x, y);
+        if (!drawn[k]) continue;
+        if (n->exact_probe) native_exact(n, g, type, &list[k], 3, prim, ctxt);
+        /* The box grows by each vertex's pixel +-1; after the triangle just before, its first two
+           are in it already (the box only grows), so only the new one can move it. */
+        const unsigned w[3] = {a, b, d};
+        for (unsigned j = last == k - 1 ? 2 : 0; j < 3; j++) {
+            if (cx[w[j]] - 1 < left) left = cx[w[j]] - 1;
+            if (cy[w[j]] - 1 < top) top = cy[w[j]] - 1;
+            if (cx[w[j]] + 1 > right) right = cx[w[j]] + 1;
+            if (cy[w[j]] + 1 > bottom) bottom = cy[w[j]] + 1;
+        }
+        if (n->indexed && !flat && last == k - 1) {
+            /* Its first two vertices are the bytes of the previous triangle's last two (the same
+               converted c[], unchanged without flat colour): native_triangle_indexed would find
+               them equal and reuse both indices, then store the third. */
+            uint32_t *o = f->indices + f->index_count;
+            o[0] = o[-2]; o[1] = o[-1]; o[2] = f->vertex_count;
+            f->vertices[f->vertex_count++] = c[d];
+            f->index_count += 3;
+            last = k;
+            recorded++;
+            continue;
+        }
+        NativeVertex t[3] = {c[a], c[b], c[d]};
+        if (flat) t[0].rgba = t[1].rgba = t[2].rgba;   /* flat: the last vertex's colour */
+        last = k;
+        if (n->indexed) native_triangle_indexed(f, type, t);
+        else {
+            memcpy(&f->vertices[f->vertex_count], t, sizeof t);
+            f->vertex_count += 3;
+        }
+        recorded++;
+    }
+    /* native_record's conversion cache after the last triangle recorded: its second and third
+       vertex (nothing in the loop reads it, so it is set once; c[] may have moved on since, and
+       native_set gives the same bytes again) */
+    if (last != UINT32_MAX) {
+        for (unsigned j = 0; j < 2; j++) {
+            const GsVertex *v = &list[last + 1 + j];
+            float x = (float)((int)v->x - (int)(offset & 65535)) * 0.0625f + 0.5f;
+            float y = (float)((int)v->y - (int)(offset >> 32 & 65535)) * 0.0625f + 0.5f;
+            n->conv_gs[j] = *v;
+            native_set(&n->conv[j], v, v, n, fst, x, y);
+        }
+    }
+    n->box[0] = left; n->box[1] = top; n->box[2] = right; n->box[3] = bottom;
+    if (g->source_path == 1) f->path1 += recorded;
+    n->stats.primitives += recorded;
+    n->stats.draws += recorded;
+}
+
+/* A strip vertex of the game's layout (gs_strip.h) as native_set converts the vertex those three
+   qwords write (gs_strip_vertex) with its own colour, ST not FST; its pixel in *px, *py. */
+static inline __attribute__((always_inline)) void native_strip_set(NativeVertex *o, const uint32_t *w, int ofx, int ofy,
+                                                                   uint32_t zmax, float zscale, const float *fog,
+                                                                   int *px, int *py)
+{
+    float x = (float)((int)(w[8] & 65535) - ofx) * 0.0625f + 0.5f;
+    float y = (float)((int)(w[9] & 65535) - ofy) * 0.0625f + 0.5f;
+    uint32_t z = w[10] >> 4 & 0xFFFFFF;
+    if (z > zmax) z = zmax;
+    *px = (int)x; *py = (int)y;
+    o->x = x; o->y = y; o->z = (float)z * zscale;
+    memcpy(&o->s, w, 12);   /* s, t, q */
+    o->fog = fog[w[11] >> 4 & 255];
+    o->rgba = (w[4] & 255) | (w[5] & 255) << 8 | (w[6] & 255) << 16 | (w[7] & 255) << 24;
+}
+
+/* native_strip's loop over triangles first..end-1 of the packet (triangle k is vertices k..k+2):
+   each drawn one recorded as native_record records it. exact: the exact probe is on, and each
+   takes native_exact first, as in native_draw. A constant in each of the two functions below, so
+   the usual loop has no call in it, and a function of its own, so its values have the registers
+   to themselves. Returns how many it recorded; *last is the latest, or UINT32_MAX. */
+static inline __attribute__((always_inline)) unsigned native_strip_loop(
+    Native *n, Gs *g, NativeFrame *f, const uint32_t *w, const GsVertex *before, unsigned first, unsigned end,
+    unsigned prim, unsigned ctxt, int ofx, int ofy, const int exact, unsigned *last)
+{
+    const uint32_t zmax = n->zmax;
+    const float zscale = n->zscale, *fog = n->vertex_fog;
+    int left = n->box[0], top = n->box[1], right = n->box[2], bottom = n->box[3];
+    NativeVertex *vertices = f->vertices;
+    uint32_t *const indices = f->indices, *o = indices + f->index_count, vertex_count = f->vertex_count;
+    unsigned recorded = 0, latest = UINT32_MAX;
+    int follows = 0;   /* the triangle right before was recorded in this loop */
+    int px, py;
+#define NATIVE_STRIP_BOX() do { \
+    if (px - 1 < left) left = px - 1; \
+    if (py - 1 < top) top = py - 1; \
+    if (px + 1 > right) right = px + 1; \
+    if (py + 1 > bottom) bottom = py + 1; \
+} while (0)
+    for (unsigned k = first; k < end; k++) {
+        const uint32_t *p = w + (k + 2) * GS_STRIP_WORDS;   /* the triangle's third vertex */
+        if (gs_strip_adc(p)) { follows = 0; continue; }
+        if (exact) {
+            GsVertex tri[3];
+            for (unsigned j = 0; j < 3; j++) gs_strip_vertex(p - (2 - j) * GS_STRIP_WORDS, before, &tri[j]);
+            native_exact(n, g, 4, tri, 3, prim, ctxt);
+        }
+        if (follows) {
+            /* Its first two vertices are the bytes of the previous triangle's last two: only the
+               third is new, and only it can move the box (the box only grows). */
+            native_strip_set(&vertices[vertex_count], p, ofx, ofy, zmax, zscale, fog, &px, &py);
+            NATIVE_STRIP_BOX();
+            o[0] = o[-2]; o[1] = o[-1]; o[2] = vertex_count++;
+        } else {
+            NativeVertex t[3];
+            for (unsigned j = 0; j < 3; j++) {
+                native_strip_set(&t[j], p - (2 - j) * GS_STRIP_WORDS, ofx, ofy, zmax, zscale, fog, &px, &py);
+                NATIVE_STRIP_BOX();
+            }
+            /* native_triangle_indexed for a strip: each of the first two is drawn from the
+               triangle before (whatever recorded it) when its bytes are the same */
+            uint32_t a = UINT32_MAX, b = UINT32_MAX;
+            if (o - indices >= 3) a = o[-2], b = o[-1];
+            if (a != UINT32_MAX && native_same_vertex(&vertices[a], &t[0])) o[0] = a;
+            else { vertices[vertex_count] = t[0]; o[0] = vertex_count++; }
+            if (b != UINT32_MAX && native_same_vertex(&vertices[b], &t[1])) o[1] = b;
+            else { vertices[vertex_count] = t[1]; o[1] = vertex_count++; }
+            vertices[vertex_count] = t[2]; o[2] = vertex_count++;
+        }
+        o += 3;
+        follows = 1; latest = k;
+        recorded++;
+    }
+#undef NATIVE_STRIP_BOX
+    f->vertex_count = vertex_count;
+    f->index_count = (unsigned)(o - indices);
+    n->box[0] = left; n->box[1] = top; n->box[2] = right; n->box[3] = bottom;
+    *last = latest;
+    return recorded;
+}
+
+static __attribute__((noinline)) unsigned native_strip_triangles(Native *n, NativeFrame *f, const uint32_t *w,
+                                                                 unsigned first, unsigned end, int ofx, int ofy,
+                                                                 unsigned *last)
+{
+    return native_strip_loop(n, NULL, f, w, NULL, first, end, 0, 0, ofx, ofy, 0, last);
+}
+
+static __attribute__((noinline)) unsigned native_strip_triangles_exact(
+    Native *n, Gs *g, NativeFrame *f, const uint32_t *w, const GsVertex *before, unsigned first, unsigned end,
+    unsigned prim, unsigned ctxt, int ofx, int ofy, unsigned *last)
+{
+    return native_strip_loop(n, g, f, w, before, first, end, prim, ctxt, ofx, ofy, 1, last);
+}
+
+/* gs.c's strips in the game's own layout (gs_strip_hook, finding 197): the drawn triangles of the
+   packet's vertices, as native_draw would draw each in turn, decoded and recorded in one pass.
+   The first goes through native_draw (it may change the state); the state then holds for the rest
+   (native_draw_strip says why). A triangle right after a recorded one adds its third vertex,
+   converted where the frame keeps it, and takes the other two indices from that triangle; one
+   after a skipped triangle converts all three and goes through native_triangle_indexed's steps.
+   A vertex no drawn triangle has is never converted. Box, vertices, indices, counts and the
+   conversion cache end as native_record leaves them. What the game's strips never are (a field
+   that is not indexed, flat shading, FST), a per-primitive diagnostic and a state that draws
+   nothing go through native_draw, triangle by triangle. */
+static void native_strip(Gs *g, const uint32_t *w, unsigned count)
+{
+    NativeExact *gpu = g->backend;
+    Native *n = gpu->native;
+    unsigned end = count - 2, i = 0;   /* triangle k is vertices k..k+2, k < end */
+    while (i < end && gs_strip_adc(w + (i + 2) * GS_STRIP_WORDS)) i++;
+    if (i == end) return;
+    const GsVertex before = g->vertex;   /* its u and v: the strip writes neither */
+    GsVertex tri[3];
+#define NATIVE_STRIP_DRAW_REST(k) do { \
+    for (; (k) < end; (k)++) \
+        if (!gs_strip_adc(w + ((k) + 2) * GS_STRIP_WORDS)) { \
+            for (unsigned j_ = 0; j_ < 3; j_++) gs_strip_vertex(w + ((k) + j_) * GS_STRIP_WORDS, &before, &tri[j_]); \
+            native_draw(g, 4, tri, 3); \
+        } \
+} while (0)
+    if (gs_vu_shadow) {   /* a shadow batch's packet: the exact path only (native_draw) */
+        NATIVE_STRIP_DRAW_REST(i);
+        return;
+    }
+    for (unsigned j = 0; j < 3; j++) gs_strip_vertex(w + (i + j) * GS_STRIP_WORDS, &before, &tri[j]);
+    native_draw(g, 4, tri, 3);
+    unsigned prim = (unsigned)((g->reg[GS_PRIM] & 7) |
+                    ((g->reg[GS_PRMODECONT] & 1 ? g->reg[GS_PRIM] : g->reg[GS_PRMODE]) & 0x7F8));
+    unsigned ctxt = prim >> 9 & 1;
+    i++;
+    if (n->interp || n->field_trace_on || n->skip || !n->current_valid || !n->indexed ||
+        n->state_version != g->state_version || n->state_ctxt != ctxt || n->state_prim != prim ||
+        ((prim & 16) && n->written != g->pixels_written) || (prim >> 8 & 1) || !(prim >> 3 & 1)) {
+        NATIVE_STRIP_DRAW_REST(i);
+        return;
+    }
+#undef NATIVE_STRIP_DRAW_REST
+    NativeFrame *f = n->recording;
+    uint64_t offset = native_offset(g, ctxt);
+    const int ofx = (int)(offset & 65535), ofy = (int)(offset >> 32 & 65535);
+    native_reserve(f, 3 * (end - i));
+    native_reserve_indices(f, 3 * (end - i));
+    unsigned last, recorded;
+    if (n->exact_probe) recorded = native_strip_triangles_exact(n, g, f, w, &before, i, end, prim, ctxt, ofx, ofy, &last);
+    else recorded = native_strip_triangles(n, f, w, i, end, ofx, ofy, &last);
+    /* native_record's conversion cache after the last triangle recorded: its second and third
+       vertex, each with its own colour */
+    if (last != UINT32_MAX) {
+        for (unsigned j = 0; j < 2; j++) {
+            const uint32_t *p = w + (last + 1 + j) * GS_STRIP_WORDS;
+            int px, py;
+            gs_strip_vertex(p, &before, &n->conv_gs[j]);
+            native_strip_set(&n->conv[j], p, ofx, ofy, n->zmax, n->zscale, n->vertex_fog, &px, &py);
+        }
+    }
+    if (g->source_path == 1) f->path1 += recorded;
+    n->stats.primitives += recorded;
+    n->stats.draws += recorded;
+}
+
+/* A translated VU1 mesh batch (gs_mesh.h; gs_mesh made the register writes its packet would make):
+   draws of their own (flag NATIVE_MESH) whose vertices are the batch's clip-space ones and whose
+   indices are the triangles its strip draws, for native.wgsl's native_mesh_vertex. The vertices
+   carry everything of their object (its matrix is in their positions, its colour scale in their
+   colours), so consecutive batches under one draw state join one command whatever object they
+   belong to (finding 168); the loop's guard band and fog are the draw's constants (the guard band
+   is one for a whole race, the fog changes within a draw state about twice a field: finding 249).
+   Where its pixels land is not known here, so the draw claims its whole scissor.
+   Nothing of it reaches the exact path: with DHD_EXACT_PROBE the batch runs on the VU too (shadow)
+   and its packet goes there. */
+_Static_assert(sizeof(GsMeshVertex) == sizeof(NativeVertex), "a mesh vertex is stored as a NativeVertex");
+
+static void native_mesh_constants(NativeConstants *k, const GsMeshHeader *h, const float offset[2], const Native *n)
+{
+    k->flags |= NATIVE_MESH | (h->flags & GS_MESH_TWO_SIDED ? NATIVE_MESH_TWO_SIDED : 0);
+    k->mesh_offset[0] = offset[0]; k->mesh_offset[1] = offset[1];
+    k->mesh_offset[2] = (float)n->zmax; k->mesh_offset[3] = n->zscale;
+    memcpy(k->mesh_clip, h->clip, sizeof k->mesh_clip);
+    memcpy(k->mesh_fog, h->fog, sizeof k->mesh_fog);
+}
+
+static void native_mesh(Gs *g, const uint32_t *words, size_t count)
+{
+    NativeExact *gpu = g->backend;
+    Native *n = gpu->native;
+    const GsMeshHeader *h = (const GsMeshHeader *)words;
+    if (!n->indexed || h->vertices > GS_MESH_MAX_ITEM_VERTICES ||
+        count * 4 < sizeof *h + h->vertices * sizeof(GsMeshVertex) + h->indices * 2) return;
+    unsigned prim = (unsigned)((g->reg[GS_PRIM] & 7) |
+                    ((g->reg[GS_PRMODECONT] & 1 ? g->reg[GS_PRIM] : g->reg[GS_PRMODE]) & 0x7F8));
+    unsigned ctxt = prim >> 9 & 1;
+    /* native_exact's bookkeeping of the Z buffer's width (and the band's place), with no vertices:
+       nothing of a mesh is drawn or logged exactly */
+    if (!(h->flags & GS_MESH_SHADOW)) native_exact(n, g, 4, NULL, 0, prim, ctxt);
+    uint64_t xy = native_offset(g, ctxt);
+    const float offset[2] = {(float)(xy & 65535), (float)(xy >> 32 & 65535)};
+    const NativeConstants *k = &n->current.constants;
+    int same = n->current_valid && n->mesh_open && n->state_version == g->state_version && n->state_ctxt == ctxt &&
+               n->state_prim == prim && !((prim & 16) && n->written != g->pixels_written) &&
+               k->mesh_offset[0] == offset[0] && k->mesh_offset[1] == offset[1] &&
+               !(k->flags & NATIVE_MESH_TWO_SIDED) == !(h->flags & GS_MESH_TWO_SIDED) &&
+               !memcmp(k->mesh_clip, h->clip, sizeof k->mesh_clip) && !memcmp(k->mesh_fog, h->fog, sizeof k->mesh_fog);
+    if (!same) {
+        native_close(n, g);
+        native_state(n, g, prim, ctxt);
+        n->state_version = g->state_version; n->state_ctxt = ctxt; n->state_prim = prim;
+        n->written = g->pixels_written;
+        n->mesh_open = 1;
+        if (n->skip) return;
+        native_mesh_constants(&n->current.constants, h, offset, n);
+        if (n->passes) native_mesh_constants(&n->second.constants, h, offset, n);
+        native_open(n);
+    }
+    if (n->skip || !h->indices) return;
+    NativeFrame *f = n->recording;
+    n->box[0] = n->box[1] = -4096; n->box[2] = n->box[3] = 4096;   /* native_close clips it to the scissor */
+    native_reserve(f, h->vertices);
+    native_reserve_indices(f, h->indices);
+    const GsMeshVertex *v = (const GsMeshVertex *)(h + 1);
+    const uint16_t *index = (const uint16_t *)(v + h->vertices);
+    uint32_t base = f->vertex_count, *o = f->indices + f->index_count;
+    memcpy(f->vertices + base, v, h->vertices * sizeof *v);
+    f->vertex_count += h->vertices;
+    for (unsigned i = 0; i < h->indices; i++) o[i] = base + index[i];
+    f->index_count += h->indices;
+    f->path1 += h->indices / 3;
+    n->stats.primitives += h->indices / 3;
     n->stats.draws++;
 }
 
@@ -1849,30 +2516,90 @@ static int native_local_copy(Gs *g)
    its depth always share a scale. */
 enum { NATIVE_SCALED_BW = 4 };
 
-/* The size a surface's texture needs, in GS pixels: what the GS worker has claimed, in 64-pixel
-   steps, never less than the texture already has. */
-static void native_wanted(const NativeSurface *s, unsigned want[2])
+static unsigned native_surface_scale(const Native *n, const NativeSurface *s)
 {
+    return s->bw >= NATIVE_SCALED_BW ? n->scale : 1;
+}
+
+/* The size a surface's texture needs, in GS pixels: what the GS worker has claimed, in 64-pixel
+   steps. Retain the texture's capacity at a fixed scale. On a scale change start from the GS
+   claims so repeated resizes cannot multiply spare texture capacity. */
+static void native_wanted(const Native *n, const NativeSurface *s, unsigned want[2])
+{
+    int keep = s->texture && s->scale == native_surface_scale(n, s);
     for (unsigned i = 0; i < 2; i++) {
         unsigned e = (unsigned)s->extent[i];
-        if (s->texture && s->size[i] / s->scale > e) e = s->size[i] / s->scale;
+        unsigned held = keep ? native_scale_gs(s->size[i], s->scale) : 0;
+        if (held > e) e = held;
         want[i] = e < 64 ? 64 : e > 2048 ? 2048 : (e + 63) & ~63u;
     }
 }
 
-void pacing_handed(double *due, double *began);   /* port/hle/kernel.c, just-in-time frames */
-void pacing_present(double due, double began);
+/* DHD_SCALE's setting as a scale code (native_scale.h): 1 to NATIVE_SCALE_MAX, 1.25, 1.5 or 1.75,
+   0 for "window" (or "match"), 2 when unset or not a scale; held to NATIVE_SCALE_MAX (said in
+   dhd.log when log). native_create's, and the browser's when the setting changes. */
+static unsigned native_scale_setting(const char *text, int log)
+{
+    if (text && (!native_stricmp(text, "window") || !native_stricmp(text, "match"))) return 0;
+    unsigned code = native_scale_parse(text);
+    if (!code) return 2;
+    if (native_scale_quarters(code) > NATIVE_SCALE_MAX * 4u) {
+        if (log) fprintf(stderr, "gs: resolution scale %u is more than this renderer draws; %u (DHD_SCALE)\n",
+                         code, NATIVE_SCALE_MAX);
+        code = NATIVE_SCALE_MAX;
+    }
+    return code;
+}
+
+void pacing_handed(double *due, double *began, double *handed);   /* port/hle/kernel.c, just-in-time frames */
+void pacing_present(double due, double began, double handed);
+void pacing_waited(double from, double to);      /* host.c: a picture waited for the render thread */
+void input_latency_presented(void);   /* port/hle/host.c, DHD_INPUT_LATENCY (finding 280) */
 
 /* Full-screen 2D cards keep their 4:3 shape after eight consecutive flat
    fields. The EE supplies a state-specific limit with each queued field: the
    goggles transition has more geometry than the later tiled card. Race, results
    and countdown views never use a primitive-count heuristic. */
 #define NATIVE_FLAT_FIELDS 8
+double host_widescreen_aspect(void);
 int host_widescreen_flat_limit(void);  /* port/hle/widescreen.c */
-static void native_viewport(const Native *n, unsigned w, unsigned h, float *vw, float *vh)
+int host_widescreen_card_drawn(void);  /* port/hle/host.c: the field's 2D was drawn for a card */
+
+/* Widescreen shows a full-screen 2D picture (a card) at 4:3 and a movie at its own shape (finding
+   140): the sides of the window are filled with the picture blurred and darkened (present.rs). */
+static int native_wide_43(const Native *n)
 {
-    float aspect = n->aspect < 0 ? (float)n->display_width / n->display_height : n->aspect;
-    if (n->wide && n->flat_fields >= NATIVE_FLAT_FIELDS && (aspect > 4.0f / 3 || aspect == 0)) aspect = 4.0f / 3;
+    return n->wide && (n->card_shown || n->movie_rows);
+}
+
+/* Whether the game should draw its next field's 2D for a card: unmapped, as at 4:3 (widescreen.c's
+   card mode, asked through host_frame_video each vsync). The render thread's answer after its last
+   picture: NATIVE_FLAT_FIELDS fields of 2D only in a row. */
+static volatile int native_card_now;
+int gs_native_card(void) { return native_card_now; }
+
+static int native_flat_field(const Native *n, const NativeFrame *f)
+{
+#ifdef DHD_IOS_RENDER
+    /* A field with no new PATH1 packets can still show the previous 3D race picture. */
+    (void)n;
+    return f->flat_limit > 0 && f->path1 < f->flat_limit;
+#else
+    return !f->path1 || (n->wide && f->path1 < f->flat_limit);
+#endif
+}
+
+/* The picture's size in a window of w x h, keeping its shape: DHD_ASPECT's; 4:3 for a card in
+   widescreen and for a movie when the shape is wider (a movie is a 4:3 picture, whatever shape the
+   game has). Before scanout, DLSS sizes a pending game field from its own display and card state. */
+static void native_viewport(const Native *n, const NativeFrame *pending, unsigned w, unsigned h, float *vw, float *vh)
+{
+    float aspect = n->aspect;
+    if (aspect < 0) aspect = pending ? (float)pending->display[5] / pending->display[6]
+                                     : (float)n->display_width / n->display_height;
+    int wide_43 = pending ? n->wide && pending->card_2d && native_flat_field(n, pending) : native_wide_43(n);
+    if (wide_43 && (aspect > 4.0f / 3 || aspect == 0)) aspect = 4.0f / 3;
+    if (!pending && n->movie_rows && aspect > 4.0f / 3) aspect = 4.0f / 3;
     *vw = (float)w, *vh = (float)h;
     if (aspect > 0) {
         if (*vw > *vh * aspect) *vw = floorf(*vh * aspect + 0.5f);
@@ -1886,7 +2613,7 @@ static void native_prepare_surfaces(Native *n, const NativeFrame *f)
 {
     unsigned surfaces = (unsigned)n->surface_count;
     unsigned want[NATIVE_SURFACES][2];
-    for (unsigned i = 0; i < surfaces; i++) native_wanted(&n->surfaces[i], want[i]);
+    for (unsigned i = 0; i < surfaces; i++) native_wanted(n, &n->surfaces[i], want[i]);
     for (int changed = 1, pass = 0; changed && pass < 4; pass++) {
         changed = 0;
         for (unsigned i = 0; i < f->command_count; i++) {
@@ -1900,11 +2627,27 @@ static void native_prepare_surfaces(Native *n, const NativeFrame *f)
     for (unsigned i = 0; i < surfaces; i++) native_surface_resources(n, &n->surfaces[i], want[i]);
 }
 
-/* After a picture's scanout: whether it is a field of 2D only (widescreen shows those 4:3). */
+/* After a picture's scanout: whether it is a field of 2D only. After NATIVE_FLAT_FIELDS of them in a
+   row the game draws its 2D for a card (native_card_now, widescreen.c), and a field of 2D only drawn
+   that way is a card: shown 4:3 with its sides filled, its text in its shape. So the picture and its
+   text switch together, at the first field the game drew for the card, and back at the first field
+   with 3D. The browser's core can't ask (its host_frame_video is a stub; its text stays mapped):
+   there a card is shown 4:3 after NATIVE_FLAT_FIELDS, as before. Each switch is logged with the
+   field's VU1 primitives and the limit of its menu state. */
 static void native_note_flat(Native *n, const NativeFrame *f)
 {
-    int flat = !f->path1 || (n->wide && f->path1 < f->flat_limit);
+    int flat = native_flat_field(n, f);
     n->flat_fields = flat ? n->flat_fields + 1 : 0;
+    native_card_now = n->wide && n->flat_fields >= NATIVE_FLAT_FIELDS;
+#ifdef NATIVE_NO_CARD_MODE
+    int card = native_card_now;
+#else
+    int card = n->wide && flat && f->card_2d;
+#endif
+    if (card != n->card_shown)
+        fprintf(stderr, "gs native: field %llu: %s (VU1 primitives %u, limit %u)\n", (unsigned long long)f->field,
+                card ? "a card, shown 4:3 and filled" : "the full width again", f->path1, f->flat_limit);
+    n->card_shown = card;
 }
 
 /* After a present: the counts and the time between presents. */
@@ -1921,19 +2664,34 @@ static void native_note_presented(Native *n)
    shape, and DHD_VIEW's quarter (present.h gs_native_view): one quarter of the 3-4 player split
    screen (presets 6-9) fills the picture: the whole is drawn twice as large, shifted and cut to
    the picture; every view is still drawn and the game is unchanged (finding 041). cut: the
-   picture's rectangle in the window, [left, right) x [top, bottom). */
-static void native_present_rect(const Native *n, unsigned w, unsigned h, float viewport[4], NativeRect *cut)
+   picture's rectangle in the window, [left, right) x [top, bottom).
+   In widescreen a movie shows only its rows (the 640 x 368 movie in the middle of the 640 x 448
+   picture, finding 055), at their own shape (about 1.62:1), as large as the window takes. Returns
+   1 when the window's sides around cut are to be filled (present.rs): widescreen's 4:3 pictures. */
+static int native_present_rect(const Native *n, unsigned w, unsigned h, float viewport[4], NativeRect *cut)
 {
     float vw, vh;
-    native_viewport(n, w, h, &vw, &vh);
+    int view = gs_native_view - 1, quarter = view >= 0 && view < 4;
+    native_viewport(n, NULL, w, h, &vw, &vh);
+    float top, height;   /* the cut's rows: the picture's, or the movie's */
+    if (n->wide && n->movie_rows && n->movie_rows < n->display_height && !quarter) {
+        float part = (float)n->movie_rows / n->display_height, shape = 4.0f / 3 / part;  /* the movie's own */
+        float mw = (float)w, mh = (float)h;
+        if (mw > mh * shape) mw = floorf(mh * shape + 0.5f);
+        else mh = floorf(mw / shape + 0.5f);
+        vw = mw, vh = mh / part;
+        top = floorf((h - mh) / 2), height = mh;
+    } else {
+        top = floorf((h - vh) / 2), height = vh;
+    }
     viewport[0] = floorf((w - vw) / 2); viewport[1] = floorf((h - vh) / 2); viewport[2] = vw; viewport[3] = vh;
-    cut->left = (int)viewport[0]; cut->top = (int)viewport[1];
-    cut->right = (int)(viewport[0] + vw); cut->bottom = (int)(viewport[1] + vh);
-    int view = gs_native_view - 1;
-    if (view >= 0 && view < 4) {
+    cut->left = (int)viewport[0]; cut->top = (int)top;
+    cut->right = (int)(viewport[0] + vw); cut->bottom = (int)(top + height);
+    if (quarter) {
         viewport[0] -= (view & 1) * vw, viewport[1] -= (view >> 1) * vh;
         viewport[2] *= 2, viewport[3] *= 2;
     }
+    return native_wide_43(n) && !quarter;
 }
 
 static void native_recycle(NativeFrame *f)
@@ -2177,6 +2935,12 @@ static int native_drawn_surface(Native *n, const NativeFrame *f)
     return -1;
 }
 
+/* A phone's app away from the screen (finding 227; the rules: render_gate.h): every piece of GPU
+   work this thread records, submits or presents passes native_gate, under queue_lock. */
+#include "render_gate.h"
+static RenderGate native_gate;      /* queue_lock (render_gate.h) */
+static Native *native_reported;     /* (a tentative definition: it is set where the renderer starts) */
+
 /* Android: the exact renderer's submits run on the render thread (dhdr_exact_set_submitter,
    port/render/src/exact/encoder.rs). On the Adreno 660 (driver 512) exact compute work recorded
    and submitted from the GS worker while this thread recorded its passes crashed this thread
@@ -2208,9 +2972,14 @@ static void native_exact_run(void (*call)(void *), void *arg, void *context)
 static void native_serve_call(Native *n)
 {
     if (!native_call.posted || native_call.done) return;
+    /* GPU work: deferred while the app is away (the poster waits; served at the return, or at the
+       quit so no poster hangs) */
+    if (!render_gate_may_start(&native_gate, n->quit)) return;
+    render_gate_begin(&native_gate);
     native_mutex_unlock(&n->queue_lock);
     native_call.call(native_call.arg);
     native_mutex_lock(&n->queue_lock);
+    render_gate_end(&native_gate);
     native_call.done = 1;
     native_cond_broadcast(&n->queue_changed);
 }
@@ -2276,32 +3045,9 @@ static void native_interp_thread(Native *n)
     }
 }
 
-void host_thread_name(const char *name);  /* port/hle/host.c */
+void host_thread_name(const char *name);  /* port/host/host_threads.c */
 
-/* DHD_ZREAD_FOLD and DHD_GPU_OVERLAP (finding 111): off unless set; 0 turns one off, any other
-   value on. They save Adreno CPU time but cost about 10% at 2x on Metal, and their probe timing is
-   not proven exact, so no platform has them on by default yet. zread.rs reads them the same way. */
-static int native_gpu_switch(const char *name)
-{
-    const char *s = getenv(name);
-    return s && strcmp(s, "0") != 0;
-}
-
-/* The experiment has no interpolation/browser publication hook. */
-static int native_fold_probe(const Native *n)
-{
-#ifdef NATIVE_INLINE
-    (void)n;
-    return 0;
-#else
-    static int on = -1;
-    if (on < 0) on = native_gpu_switch("DHD_ZREAD_FOLD");
-    return on && !n->interp;
-#endif
-}
-
-/* Experimental same-picture probe: request it before encoding, take at the old publication
-   point, and exclude the current tag in Rust. Disabled until the native-read exactness gate. */
+/* Start a copy of the probe requested by the EE from the picture just drawn. */
 static void native_zread_start_picture(Native *n)
 {
     if (n->exact_probe == 1) return;
@@ -2323,8 +3069,7 @@ static void native_zread_start_picture(Native *n)
    copy of what the EE's probe asks for now, from the Z surface just drawn (finding 097). */
 static void native_zread_after(Native *n)
 {
-    /* Even with the exact probe, a skipped batched present must flush the picture. */
-    if (n->exact_probe == 1 && !(native_fold_probe(n) && native_gpu_switch("DHD_GPU_OVERLAP"))) return;
+    if (n->exact_probe == 1) return;
     uint32_t rect[4];
     uint64_t tag;
     if (dhdr_native_zread_take(n->r, n->zread_bits, 64 * 64, rect, &tag)) {
@@ -2345,24 +3090,100 @@ static void native_zread_after(Native *n)
                     (unsigned)(tag >> 32), rect[0], rect[1], rect[2], rect[3], lo, hi);
         }
     }
-    if (!native_fold_probe(n)) native_zread_start_picture(n);
+    native_zread_start_picture(n);
 
 }
 
 /* The next handed field drawn and its frame recycled; 0 once told to quit. The render thread's
    loop, or with NATIVE_INLINE the field's own vsync (the field is already pending, so no wait). */
+/* The platform's callback and the game's return (render_gate.h, finding 227): the render thread
+   finishes the GPU work under way, starts none while the app is away, and leaves the fields queued
+   for the return (dropping them would drop their uploads). What that guarantees: no new GPU work or
+   present from this thread after gs_render_quiet says so; work submitted before may still run on
+   the GPU (iOS lets that finish; it forbids new work from the background). Not covered: the GS
+   worker's own exact Z-probe submits on iOS (they don't come through this thread; the worker blocks
+   on the held queue within two fields). Desktops never set the hold: only a phone's background
+   event (present.c's lifecycle watch) and the iOS app's callbacks do. */
+static void gate_lock(Native *n, int on)
+{
+    if (!n) return;
+    if (on) native_mutex_lock(&n->queue_lock);
+    else native_mutex_unlock(&n->queue_lock);
+}
+
+unsigned gs_render_leave(void)
+{
+    Native *n = native_reported;
+    gate_lock(n, 1);
+    unsigned generation = render_gate_leave(&native_gate);
+    gate_lock(n, 0);
+    return generation;
+}
+
+unsigned gs_render_generation(void)
+{
+    Native *n = native_reported;
+    gate_lock(n, 1);
+    unsigned generation = native_gate.generation;
+    native_gate.hold = 1;   /* the game's own wait holds too (its callback may still come) */
+    gate_lock(n, 0);
+    return generation;
+}
+
+unsigned gs_render_current(void)
+{
+    Native *n = native_reported;
+    gate_lock(n, 1);
+    unsigned generation = native_gate.generation;
+    gate_lock(n, 0);
+    return generation;
+}
+
+int gs_render_release(unsigned generation)
+{
+    Native *n = native_reported;
+    gate_lock(n, 1);
+    int released = render_gate_release(&native_gate, generation), held = native_gate.held;
+    if (released) {
+        native_gate.held = 0;
+        if (n) native_cond_broadcast(&n->queue_changed);   /* a deferred call or a held field goes now */
+    }
+    gate_lock(n, 0);
+    if (released && held) fprintf(stderr, "gs: the renderer held %d fields while the app was away; it draws them now\n", held);
+    return released;
+}
+
+int gs_render_quiet(void)
+{
+    Native *n = native_reported;
+    gate_lock(n, 1);
+    int quiet = render_gate_quiet(&native_gate);
+    gate_lock(n, 0);
+    return quiet;
+}
+
 static int native_render_next(Native *n)
 {
-    double rs_wait = native_rstat_start();
+    double rs_wait = native_rstat_start(), waited = perf_log_on() ? host_wall_seconds() : 0;
     native_mutex_lock(&n->queue_lock);
-    NATIVE_WAIT(n, !n->pending_count && !n->quit);
-    if (n->quit) { native_mutex_unlock(&n->queue_lock); return 0; }
+    for (;;) {
+        NATIVE_WAIT(n, !n->pending_count && !n->quit);
+        if (n->quit) { native_mutex_unlock(&n->queue_lock); return 0; }
+        if (render_gate_may_start(&native_gate, n->quit)) break;
+        native_gate.held = n->pending_count;   /* held: the field stays queued */
+        native_mutex_unlock(&n->queue_lock);
+        native_sleep_ns(5000000);
+        native_mutex_lock(&n->queue_lock);
+    }
+    render_gate_begin(&native_gate);   /* the picture: GPU work under way (gs_render_quiet) */
     NativeFrame *f = n->pending[0];
     n->pending[0] = n->pending[1];
     n->pending_count--;
     native_cond_broadcast(&n->queue_changed);
     native_mutex_unlock(&n->queue_lock);
     native_rstat_add(RSTAT_WAIT, rs_wait);
+    if (!n->interp) pacing_waited(f->waiting_at, host_wall_seconds());  /* the presenter's holds it sat through */
+    if (waited) perf_wait_self(host_wall_seconds() - waited);  /* waiting for the next field: not work */
     /* The frame from here (the field handed over) to the last Z copy: the render thread's work. */
     double rs_frame = native_rstat_start();
     static int spikes = -1;
@@ -2374,7 +3195,10 @@ static int native_render_next(Native *n)
     if (spikes && host_wall_seconds() - asked >= 0.002)   /* another thread held the context */
         fprintf(stderr, "spike_lock: field=%llu start=%.9f ms=%.3f\n", (unsigned long long)f->field, asked,
                 (host_wall_seconds() - asked) * 1e3);
-    n->present_due = f->due, n->present_began = f->began;
+    n->present_due = f->due, n->present_began = f->began, n->present_handed = f->handed;
+#ifdef NATIVE_REFLEX
+    dhd_reflex_submit(f->began);
+#endif
     native_picture(n, f, f->vertices, 1);
     double rs_zread = native_rstat_start();
     native_zread_after(n);
@@ -2384,6 +3208,7 @@ static int native_render_next(Native *n)
     native_rstat_end();
     native_recycle(f);
     native_mutex_lock(&n->queue_lock);
+    render_gate_end(&native_gate);
     n->free_frames[n->free_count++] = f;
     n->rendered = f->field;
     native_cond_broadcast(&n->queue_changed);
@@ -2405,9 +3230,41 @@ static int SDLCALL native_thread(void *argument)
     dhdr_exact_set_submitter(native_exact_run, n);
     fprintf(stderr, "gs: exact submits run on the render thread\n");
 #endif
-    if (n->interp) { native_interp_thread(n); return 0; }
-    while (native_render_next(n)) {}
+    if (n->interp) native_interp_thread(n);
+    else while (native_render_next(n)) {}
+    /* Left for good (native_stop): from here this thread touches nothing of the renderer's. A call
+       the exact renderer posted meanwhile is run by its poster from now on (native_call.live). */
+    native_mutex_lock(&n->queue_lock);
+#ifdef NATIVE_EXACT_ON_RENDER
+    native_call.live = 0;
+    native_serve_call(n);
+#endif
+    n->thread_exited = 1;
+    native_cond_broadcast(&n->queue_changed);
+    native_mutex_unlock(&n->queue_lock);
     return 0;
+}
+
+/* The end of the process (host_end.h, the render stage): the render thread finishes the picture it
+   is drawing and leaves; waits for it 1 s at most (a present stuck in the driver), then goes on
+   without it. Finding 210: exit() with this thread alive let the GPU driver's static destructors
+   destroy a mutex it then locked (bionic aborts on that). */
+static void native_stop(void)
+{
+    Native *n = native_reported;
+    if (!n) return;
+    native_mutex_lock(&n->queue_lock);
+    if (!n->thread) { native_mutex_unlock(&n->queue_lock); return; }
+    n->quit = 1;
+    native_cond_broadcast(&n->queue_changed);
+    for (int waited = 0; !n->thread_exited && waited < 1000; waited++) {
+        native_mutex_unlock(&n->queue_lock);
+        native_sleep_ns(1000000);
+        native_mutex_lock(&n->queue_lock);
+    }
+    int exited = n->thread_exited;
+    native_mutex_unlock(&n->queue_lock);
+    if (!exited) fprintf(stderr, "gs native: the render thread did not stop within 1 s; the process leaves without it\n");
 }
 #endif
 
@@ -2435,15 +3292,24 @@ int gs_gpu_native(const Gs *g)
     return g && g->backend && ((const NativeExact *)g->backend)->native != NULL;
 }
 
+#ifdef NATIVE_DLSS_CAMERA
+void gs_native_camera(Gs *g, const DhdCamera *camera)
+{
+    Native *n = ((NativeExact *)g->backend)->native;
+    n->recording->camera = *camera;
+}
+#endif
+
 void gs_native_vsync(Gs *g, unsigned *width, unsigned *height, int resize)
 {
-    double due, began;
-    pacing_handed(&due, &began);
-    gs_native_vsync_handed(g, width, height, resize, due, began, host_widescreen_flat_limit());
+    double due, began, handed;
+    pacing_handed(&due, &began, &handed);
+    gs_native_vsync_handed(g, width, height, resize, due, began, handed, host_widescreen_flat_limit(), host_widescreen_card_drawn(),
+                           host_widescreen_aspect());
 }
 
-void gs_native_vsync_handed(Gs *g, unsigned *width, unsigned *height, int resize, double due, double began,
-                            int flat_limit)
+void gs_native_vsync_handed(Gs *g, unsigned *width, unsigned *height, int resize, double due, double began, double handed,
+                            int flat_limit, int card_2d, double output_aspect)
 {
     FILE *trace = native_field_trace("registers");
     if (trace) {
@@ -2479,7 +3345,8 @@ void gs_native_vsync_handed(Gs *g, unsigned *width, unsigned *height, int resize
     /* scanout reads display_state[0] = d[0..3] and [1] = d[4..7] with b.x = DBY etc. */
     uint32_t packed[12] = {d[0], d[1] / 32, d[2], d[3], d[4], d[5], d[6], d[7]};
     f->display_surface = -1;
-    if ((pmode & 3) && d[2] && d[5] && d[6] && d[5] <= 1024 && d[6] <= 1024 && psm_color(d[0])) {
+    if (!(pmode & 3)) f->display_surface = NATIVE_DISPLAY_OFF;  /* no read circuit on: a black screen */
+    else if (d[2] && d[5] && d[6] && d[5] <= 1024 && d[6] <= 1024 && psm_color(d[0])) {
         f->display_surface = native_surface(n, (unsigned)fb & 511, d[2], d[0], 0);
         if (f->display_surface >= 0) {
             native_claim(n, g, f->display_surface, d[0], (int)d[3], (int)d[4], (int)(d[3] + d[5] - 1),
@@ -2490,10 +3357,12 @@ void gs_native_vsync_handed(Gs *g, unsigned *width, unsigned *height, int resize
     } else n->stats.display_missing++;
     memcpy(f->display, packed, sizeof packed);
     f->flat_limit = (unsigned)flat_limit;
+    f->output_aspect = output_aspect;
+    f->card_2d = card_2d;
     f->field = ++n->field;
     if (n->texpack) texpack_field(n->field);
     f->time = host_wall_seconds();
-    f->due = due, f->began = began;
+    f->due = due, f->began = began, f->handed = handed;
     n->stats.frames++;
     if (n->field <= n->full_until) n->stats.full_fields++;
     if (n->trace_fields) {
@@ -2516,8 +3385,13 @@ void gs_native_vsync_handed(Gs *g, unsigned *width, unsigned *height, int resize
 #endif
     /* One field waits for the render thread; with DHD_INTERP two, so the EE never waits for a
        display refresh. */
+    /* The GS worker (or the game thread) waiting here waits for the render thread: perf_log's
+       busy time leaves it out (two clock reads, only when it waits). */
+    double handoff = (n->pending_count >= (n->interp ? 2u : 1u) || !n->free_count) && perf_log_on() ? host_wall_seconds() : 0;
+    f->waiting_at = host_wall_seconds();  /* pacing_waited: from here it waits for the render thread */
     while (n->pending_count >= (n->interp ? 2u : 1u)) native_cond_wait(&n->queue_changed, &n->queue_lock);
     while (!n->free_count) native_cond_wait(&n->queue_changed, &n->queue_lock);
+    if (handoff) perf_wait_self(host_wall_seconds() - handoff);
     n->pending[n->pending_count++] = f;
     n->handed = f->field;
     n->recording = n->free_frames[--n->free_count];
@@ -2578,22 +3452,22 @@ static uint32_t *native_window_picture(Native *n, unsigned *width, unsigned *hei
         if (!grown) return n->picture;
         out = grown, out_size = (size_t)w * h;
     }
-    float vw, vh;
-    native_viewport(n, w, h, &vw, &vh);
-    int x0 = (int)floorf((w - vw) / 2), y0 = (int)floorf((h - vh) / 2);
+    float rect[4];
+    NativeRect cut;
+    native_present_rect(n, w, h, rect, &cut);   /* widescreen's fill beside a 4:3 picture is left black here */
     for (unsigned y = 0; y < h; y++)
         for (unsigned x = 0; x < w; x++) {
-            int px = (int)x - x0, py = (int)y - y0;
+            int px = (int)x - (int)rect[0], py = (int)y - (int)rect[1];
             uint32_t c = 0xFF000000u;
-            if (px >= 0 && py >= 0 && px < (int)vw && py < (int)vh)
-                c = n->picture[(unsigned)(py * (float)*height / vh) * *width + (unsigned)(px * (float)*width / vw)];
+            if ((int)x >= cut.left && (int)y >= cut.top && (int)x < cut.right && (int)y < cut.bottom)
+                c = n->picture[(unsigned)(py * (float)*height / rect[3]) * *width + (unsigned)(px * (float)*width / rect[2])];
             out[y * w + x] = c;
         }
     *width = w, *height = h;
     return out;
 }
 
-void gs_native_movie(Gs *g, const uint32_t *rgba, unsigned width, unsigned height)
+void gs_native_movie(Gs *g, const uint32_t *rgba, unsigned width, unsigned height, unsigned rows)
 {
     NativeFrame *f = ((NativeExact *)g->backend)->native->recording;
     f->movie_on = 0;
@@ -2604,7 +3478,7 @@ void gs_native_movie(Gs *g, const uint32_t *rgba, unsigned width, unsigned heigh
         f->movie = grown, f->movie_capacity = width * height;
     }
     memcpy(f->movie, rgba, (size_t)width * height * 4);
-    f->movie_width = width, f->movie_height = height, f->movie_on = 1;
+    f->movie_width = width, f->movie_height = height, f->movie_rows = rows, f->movie_on = 1;
 }
 
 uint32_t *gs_native_picture(Gs *g, unsigned *width, unsigned *height)
@@ -2695,7 +3569,9 @@ static void native_profile(Native *n)
 }
 
 static void native_exit_report(void);
+#ifdef NATIVE_INLINE
 static Native *native_reported;
+#endif
 static void native_exit_report(void) { if (native_reported) native_profile(native_reported); }
 
 /* DHD_ASPECT: 4:3 (a television's picture, the default), 16:9 or any W:H, stretch, pixels, or
@@ -2707,6 +3583,7 @@ static void native_aspect_options(Native *n)
     unsigned aw = 4, ah = 3;
     double host_widescreen_aspect(void);
     n->wide = (float)host_widescreen_aspect();
+    /* iOS's game-thread widescreen update follows the active output, including hotplug. */
     if (aspect && !strcmp(aspect, "wide")) n->aspect = n->wide ? n->wide : 4.0f / 3;
     else if (aspect && !strcmp(aspect, "stretch")) n->aspect = 0;
     else if (aspect && !strcmp(aspect, "pixels")) n->aspect = -1;
@@ -2714,6 +3591,17 @@ static void native_aspect_options(Native *n)
         if (aspect && (sscanf(aspect, "%u:%u", &aw, &ah) != 2 || !aw || !ah)) aw = 4, ah = 3;
         n->aspect = (float)aw / ah;
     }
+}
+
+/* The decoded textures' budget (finding 281) for a device with ram_mib MiB of memory (0: not known):
+   1/16 of it, at least 128 and at most 512 MiB (a 3 GB iPhone 179 MiB, 4 GB 256 MiB, 8 GB and more
+   512 MiB: on a PC the 4096 slots seldom reach it). DHD_NATIVE_TEXTURE_MB sets it (tests). */
+static uint64_t native_texture_budget(uint64_t ram_mib)
+{
+    const char *mb = getenv("DHD_NATIVE_TEXTURE_MB");
+    if (mb && atoi(mb) > 0) return (uint64_t)atoi(mb) << 20;
+    uint64_t budget = ram_mib ? ram_mib / 16 : 256;
+    return (budget < 128 ? 128 : budget > 512 ? 512 : budget) << 20;
 }
 
 /* A new renderer's shared state, before the backend creates its device objects; NULL without memory. */
@@ -2730,6 +3618,11 @@ static Native *native_create(NativeExact *exact)
     for (unsigned i = 1; i < NATIVE_FRAMES; i++) n->free_frames[n->free_count++] = &n->frames[i];
     const char *interp = getenv("DHD_INTERP"), *hz = getenv("DHD_INTERP_HZ");
     n->interp = interp && atoi(interp) != 0;
+#if defined(__ANDROID__) || defined(DHD_IOS_RENDER)
+    /* its own picture loop doesn't pass the render gate a phone's background needs (finding 227) */
+    if (n->interp) fprintf(stderr, "gs: DHD_INTERP is not offered on a phone; ignored\n");
+    n->interp = 0;
+#endif
 #ifdef NATIVE_INLINE
     n->interp = 0;  /* its pictures come between fields, from a thread of their own */
 #endif
@@ -2738,18 +3631,11 @@ static Native *native_create(NativeExact *exact)
     n->indexed = !n->interp && !(indexed && atoi(indexed) == 0);
     n->logs[1].state_version = UINT64_MAX;
     for (unsigned i = 0; i < 512; i++) n->owner[i] = n->top_owner[i] = -1;
-    /* DHD_SCALE (dhd.ini "scale"): 1 to NATIVE_SCALE_MAX (default 2), or "window" for the smallest
+    /* DHD_SCALE (dhd.ini "scale"): 1 to NATIVE_SCALE_MAX (default 2), 1.25, 1.5 or 1.75 (finding
+       287), or "window" for the smallest
        scale whose picture is as tall as the window. Upscaling draws only the pictures; the exact
        backend answering the game's reads stays at 1x. */
-    const char *scale = getenv("DHD_SCALE");
-    n->scale_setting = 2;
-    if (scale && (!native_stricmp(scale, "window") || !native_stricmp(scale, "match"))) n->scale_setting = 0;
-    else if (scale && atoi(scale) >= 1) n->scale_setting = (unsigned)atoi(scale);
-    if (n->scale_setting > NATIVE_SCALE_MAX) {
-        fprintf(stderr, "gs: resolution scale %u is more than this renderer draws; %u (DHD_SCALE)\n",
-                n->scale_setting, NATIVE_SCALE_MAX);
-        n->scale_setting = NATIVE_SCALE_MAX;
-    }
+    n->scale_setting = native_scale_setting(getenv("DHD_SCALE"), 1);
     return n;
 }
 
@@ -2773,13 +3659,24 @@ static void native_install(Gs *g, NativeExact *exact, Native *n, const char *api
     exact->clip_on = 1;
     exact->e.upload_lazily = 1;  /* the probe's draws need only the uploaded pages they touch */
     g->draw = native_draw;
+    g->draw_strip = native_draw_strip;
+    gs_strip_hook = native_strip;
     g->local_copy = native_local_copy;
     g->flush_draw = native_flush_draw;
     g->write_high = native_write_high;
     g->stage_pages = native_stage_pages;
     g->fetch_pages = native_fetch_pages;
+    g->read_image = native_colour_read;
     const char *exact_probe = getenv("DHD_EXACT_PROBE");
     n->exact_probe = exact_probe ? atoi(exact_probe) : 0;
+#ifdef NATIVE_DLSS_CAMERA
+    /* The game must never read jittered depth. Select the unshifted probe
+       before the VU chooses whether to emit its matching shadow packets. */
+    if (dhd_dlss_active()) n->exact_probe = 1;
+#endif
+    gs_mesh_hook = native_mesh;   /* DHD_NATIVE_VU1 (port/hle/vu1_mesh.inc, finding 164) */
+    /* none where the GPU can't draw meshes (the renderer said why; Native VU, finding 194) */
+    __atomic_store_n(&gs_mesh_mode, !n->indexed || !dhdr_native_meshes() ? 0 : n->exact_probe ? 2 : 1, __ATOMIC_RELAXED);
     n->trace_probes = getenv("DHD_NATIVE_PROBES") != NULL;
     if (getenv("DHD_NATIVE_SURFACES") && !(n->usage = calloc(NATIVE_SURFACES, sizeof *n->usage))) native_oom("usage");
     const char *texlog = getenv("DHD_NATIVE_TEXLOG");
@@ -2799,11 +3696,16 @@ static void native_install(Gs *g, NativeExact *exact, Native *n, const char *api
             fputs("field,t,cpu_ms,gpu_ms,draws,self_copies,self_copy_px,copies,copy_px,imports,import_px\n", n->trace_pictures);
     }
     native_reported = n;
-    atexit(native_exit_report);
+#ifndef NATIVE_INLINE
+    host_end_add(HOST_END_RENDER, "render thread", native_stop);
+#endif
+    host_end_add(HOST_END_REPORT, "native report", native_exit_report);
     fprintf(stderr, "gs: native renderer (DHD_RENDER=native); exact GS only for the Z probe\n");
     fprintf(stderr, "gs: native renderer on %s\n", api);
-    if (n->scale_setting) fprintf(stderr, "gs: resolution scale %u (DHD_SCALE)\n", n->scale_setting);
-    else fprintf(stderr, "gs: resolution scale matching the window (DHD_SCALE)\n");
+    /* what was asked (the scale in use: "gs native: resolution scale" at the first picture) */
+    char asked[16];
+    if (n->scale_asked) fprintf(stderr, "gs: resolution scale %s asked (DHD_SCALE)\n", native_scale_text(n->scale_asked, asked));
+    else fprintf(stderr, "gs: resolution scale matching the window asked (DHD_SCALE)\n");
     if (n->interp)
         fprintf(stderr, "gs: interpolated frames (DHD_INTERP=1), paced by %s\n", n->interp_hz ? "DHD_INTERP_HZ" : "vsync");
 }

@@ -7,6 +7,11 @@ export const LISTING_REFRESH_MS = 30_000;
 const LISTING_TTL_MS = 90_000;
 
 export interface LobbyEntry {
+  phase?: string;
+  raceStartedAt?: number | null;
+  finishEndsAt?: number | null;
+  nextRaceAt?: number | null;
+  full?: boolean;
   code: string;
   roomName: string;
   version: string;
@@ -14,6 +19,13 @@ export interface LobbyEntry {
   players: number;
   maxPlayers: number;
   hostName: string;
+  /** Where the room runs ("EU", "NA", "ASIA"...; "" unknown) and its Cloudflare location, and the
+      region of the player who made it (src/region.ts, finding 135). */
+  region?: string;
+  colo?: string;
+  createdIn?: string;
+  /** The finer name of where it runs ("EU WEST"...; src/region.ts roomArea, finding 181). */
+  area?: string;
 }
 
 interface Stored extends LobbyEntry {
@@ -39,6 +51,6 @@ export class LobbyIndex extends DurableObject<Env> {
       else out.push(entry);
     }
     if (stale.length) await this.ctx.storage.delete(stale);
-    return out;
+    return out.sort((a,b) => b.players - a.players);
   }
 }

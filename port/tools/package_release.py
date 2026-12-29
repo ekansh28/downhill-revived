@@ -11,9 +11,13 @@ DownhillRevived-<version>-mac-experimental.zip and -linux-experimental.zip, and 
     python port/tools/package_release.py --launcher PATH # a ready build_launcher.py DownhillRevived.exe
     python port/tools/package_release.py --platform mac --game PATH [--launcher PATH]
     python port/tools/package_release.py --merge OTHER/latest.json   # add another machine's platform
+    python port/tools/package_release.py --platform android         # the APK (signing key: BUILDING.md)
+    python port/tools/package_release.py --platform ios --core core_*.c   # the unsigned IPA, on a Mac
+    python port/tools/package_release.py --sums                     # only SHA256SUMS again
 
---platform is win, mac (Apple Silicon) or linux (x64); the default is the host's. The launcher is
-built for the host only (build_launcher.py), so each platform is packaged on its own machine (a
+--platform is win, mac (Apple Silicon), linux (x64), android (arm64) or ios (arm64); the default is the
+host's.
+The launcher is built for the host only (build_launcher.py), so each platform is packaged on its own machine (a
 mac or linux layout can be looked at from Windows with --launcher and --game). mac and linux take
 the game as --game PATH (build_host64's targets for them); --exe is the same option.
 
@@ -30,7 +34,29 @@ reads (port/launcher/src-tauri/src/update.rs, finding 054): {"version", "url", "
 (the zip as a GitHub release asset of tag v<version>, or --base-url + the zip's name), "sha256"
 (the zip's), "size"}}}. Each run adds its platform to a latest.json of the same version already
 there (--merge adds the entries of another machine's). Publish the zips and latest.json, with every
-platform in it, as assets of the GitHub release tagged v<version>.
+platform in it, as assets of the GitHub release tagged v<version>. Every run (and --merge) also
+writes SHA256SUMS beside them: the SHA-256 of each release file there (DownhillRevived-<version>-*
+but the symbols, and latest.json), as sha256sum prints them; after copying another machine's
+files in, --sums writes it again. The symbols (KEPT_SUFFIXES: the Windows link map, Android's
+libmain.debug.so) stay beside the release files and are kept with them, never published: they
+name the code addresses of players' crash reports (finding 152).
+
+Android (finding 143, experimental): --platform android builds the release APK with
+port/android/build_apk.py --release from --wasm (signed with the key the DHD_ANDROID_* variables
+name; never in the repository) or takes a ready one (--apk), and puts it in the release folder as
+DownhillRevived-<version>-android-experimental.apk, with latest.json's "android" entry (the game's
+update notice reads it, port/host/android_update.c; launchers ignore the key). The APK carries
+LICENSE.txt and THIRD-PARTY-NOTICES.txt (with the Rust crates linked into libmain.so) as assets.
+--pgo-use PROFDATA builds libmain.so with that merged phone profile (build_apk.py's --pgo-use;
+finding 146: record one at least once per release).
+Checked: build_apk.check_release (one signer, the release certificate build_apk.RELEASE_CERT_SHA256
+unless --new-signing-key, not debuggable, version, arm64-v8a only), every file in
+it as the zips' are (game data names and bytes, servers, local paths), libmain.so's version and
+its absolute paths and servers as the game's.
+Kept beside it, not published: DownhillRevived-<version>-android-libmain.debug.so, build_host64.py's
+libmain.so before its symbols were stripped, when its GNU build ID is the APK's libmain.so's
+(dhd.log's backtrace and Android's tombstone give libmain.so+offsets; llvm-symbolizer
+--obj=that-file 0xOFFSET or llvm-addr2line -fe that-file 0xOFFSET name them; finding 152).
 
 The Windows zip holds one folder, DownhillRevived-<version>, with:
   DownhillRevived.exe      the launcher (port/launcher, finding 093; built by build_launcher.py): settings,
@@ -75,7 +101,7 @@ macOS (-mac-experimental.zip): Downhill Revived.app, with Contents/Info.plist (b
 tauri.conf.json, the version, LSMinimumSystemVersion 11.0, NSHighResolutionCapable),
 Contents/MacOS/DownhillRevived (the launcher, the bundle's executable) and Contents/MacOS/dhd (the
 game, a helper started by it), Contents/Resources/icon.icns (the launcher's icon) and the three text
-files. On a Mac the bundle is signed ad hoc (codesign --force --deep -s -; no Apple developer
+files, with recomplauncher.json beside the app (outside the signed bundle). On a Mac the bundle is signed ad hoc (codesign --force --deep -s -; no Apple developer
 account: players allow it once under Privacy & Security). Elsewhere it isn't, and latest.json is
 left alone: such a zip only shows the layout. Linux (-linux-experimental.zip): the Windows layout's folder with
 DownhillRevived, dhd and the text files. A zip on both, so the launcher has one extractor; the
@@ -107,6 +133,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import build_launcher  # noqa: E402
 import dxc  # noqa: E402
+import installers  # noqa: E402
 import scan_retail  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -174,7 +201,7 @@ LINUX_SYMBOLS = {'GLIBC': LINUX_GLIBC, 'GCC': (4, 2, 0)}
 
 # The platforms whose builds are experimental (0.7.0: macOS and Linux): "-experimental" after the
 # platform in the zip's name. latest.json's key stays the platform's (update.rs PLATFORM).
-EXPERIMENTAL = ('mac', 'linux')
+EXPERIMENTAL = ('mac', 'linux', 'android', 'ios')
 
 
 class Platform:
@@ -189,11 +216,15 @@ PLATFORMS = {
     'win': Platform('win', RUST_TRIPLE, '.exe', 'PE x64', 'Windows'),
     'mac': Platform('mac', 'aarch64-apple-darwin', '', 'Mach-O arm64', 'macOS'),
     'linux': Platform('linux', 'x86_64-unknown-linux-gnu', '', 'ELF x86-64', 'Linux'),
+    'android': Platform('android', 'aarch64-linux-android', '', 'ELF arm64', 'Android'),
 }
+PLATFORMS['android'].game, PLATFORMS['android'].launcher = 'libmain.so', None   # no launcher: the APK
+PLATFORMS['ios'] = Platform('ios', 'aarch64-apple-ios', '', 'Mach-O arm64', 'iOS')
+PLATFORMS['ios'].game, PLATFORMS['ios'].launcher = 'Downhill Revived', None   # the app's executable (finding 224)
 
 
 def binary_kind(data):
-    """'PE x64', 'Mach-O arm64', 'ELF x86-64', or None."""
+    """'PE x64', 'Mach-O arm64', 'ELF x86-64', 'ELF arm64', or None."""
     if data[:2] == b'MZ' and len(data) > 0x40:
         pe = int.from_bytes(data[0x3C:0x40], 'little')
         if data[pe:pe + 4] == b'PE\0\0' and data[pe + 4:pe + 6] == b'\x64\x86':  # IMAGE_FILE_MACHINE_AMD64
@@ -202,6 +233,8 @@ def binary_kind(data):
         return 'Mach-O arm64'
     if data[:5] == b'\x7fELF\x02' and int.from_bytes(data[18:20], 'little') == 62:  # ELFCLASS64, EM_X86_64
         return 'ELF x86-64'
+    if data[:5] == b'\x7fELF\x02' and int.from_bytes(data[18:20], 'little') == 183:  # ELFCLASS64, EM_AARCH64
+        return 'ELF arm64'
     return None
 
 
@@ -228,9 +261,25 @@ def server_strings(settings):
     return out
 
 
+HOST_CHARS = frozenset(b'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-')
+
+
+# WORKERS_HOST's own domain part: searched alone, then walked back over the host's characters
+WORKERS_SUFFIX = re.compile(rb'workers\.dev')
+
+
 def other_hosts(text):
-    """workers.dev hosts in text other than the official server."""
-    return sorted({m.group(0).lower() for m in WORKERS_HOST.finditer(text)} - {OFFICIAL_HOST})
+    """The hosts WORKERS_HOST matches in text, other than the official server: each WORKERS_SUFFIX
+    with the run of host characters before it. Found from the suffix backwards, so the time is
+    linear: the regex alone retries every start of a long run of letters and digits, which took
+    tens of minutes on the AppImage's bundled libraries."""
+    lowered, found = text.lower(), set()
+    for m in WORKERS_SUFFIX.finditer(lowered):
+        start = m.start()
+        while start > 0 and text[start - 1] in HOST_CHARS:
+            start -= 1
+        found.add(lowered[start:m.end()])
+    return sorted(found - {OFFICIAL_HOST})
 
 
 def code_ranges(data):
@@ -255,7 +304,7 @@ def code_ranges(data):
                     if struct.unpack_from('<I', data, section + 64)[0] & 0x80000400:  # S_ATTR_*_INSTRUCTIONS
                         yield offset, size
             at += cmd_size
-    elif kind == 'ELF x86-64':
+    elif kind in ('ELF x86-64', 'ELF arm64'):
         table, entry, count = struct.unpack_from('<Q', data, 0x28)[0], *struct.unpack_from('<HH', data, 0x3A)
         for k in range(count):
             kind_, flags, _, offset, size = struct.unpack_from('<IQQQQ', data, table + entry * k + 4)
@@ -515,8 +564,8 @@ def rust_notices(platform=PLATFORMS['win']):
     """The notices of the Rust crates linked into the platform's game and launcher (linked_crates, for its
     target), as text: a list, then each licence text once with the crates it covers, then the Apache
     License 2.0 text (also the WABT runtime's, THIRD-PARTY-NOTICES.txt)."""
-    both = {(p['name'], p['version']): p for p in linked_crates(triple=platform.triple) +
-            linked_crates(LAUNCHER_CRATE, 'dhd_launcher', (), platform.triple)}
+    launcher = linked_crates(LAUNCHER_CRATE, 'dhd_launcher', (), platform.triple) if platform.launcher else []
+    both = {(p['name'], p['version']): p for p in linked_crates(triple=platform.triple) + launcher}
     crates = [both[k] for k in sorted(both)]
     rows, texts, apache, mpl_without = [], {}, None, []
     for p in crates:
@@ -543,7 +592,8 @@ def rust_notices(platform=PLATFORMS['win']):
         if mpl is None:
             sys.exit('no MPL-2.0 text for %s; not packaged' % ', '.join(mpl_without))
         mpl[2].extend(mpl_without)
-    title = 'Rust crates linked into %s and %s' % (platform.game, platform.launcher)
+    title = ('Rust crates linked into %s and %s' % (platform.game, platform.launcher) if platform.launcher
+             else 'Rust crates linked into %s' % platform.game)
     out = [title,
            '=' * len(title),
            '',
@@ -578,10 +628,21 @@ def source_changes():
     return r.stdout.splitlines()
 
 
+def require_release_split(out):
+    """Stop unless the game in out was built from one unit or wasm2c's own parts (build_host64.py
+    --release, as every release before finding 151): its development chunks cost the game ~1.5 % on
+    a phone. build_host64.py writes which in split.txt (one, wasm2c, chunks)."""
+    split = out / 'split.txt'
+    kind = split.read_text().strip() if split.exists() else 'unknown (no split.txt)'
+    if kind not in ('one', 'wasm2c'):
+        sys.exit("%s: the game was built from %s C, not a release build (build_host64.py --release); "
+                 "not packaged" % (out, kind))
+
+
 def build_exe(wasm, sdl_lib, sdl_include, jobs):
     """dhd64.exe from the module, by build_host64.py on the Rust renderer, under WORK."""
     cmd = [sys.executable, str(ROOT / 'port' / 'tools' / 'build_host64.py'), str(wasm),
-           '--num-outputs', '8', '--sdl-lib', str(sdl_lib), '--sdl-include', str(sdl_include),
+           '--num-outputs', '8', '--release', '--sdl-lib', str(sdl_lib), '--sdl-include', str(sdl_include),
            '--out', str(WORK), '--jobs', str(jobs)]
     print('building: ' + ' '.join(cmd), flush=True)
     result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace')
@@ -637,10 +698,13 @@ def layout(platform, version, launcher, game, notices):
                  contents + 'MacOS/' + platform.game: game,
                  contents + 'Resources/icon.icns': (LAUNCHER_CRATE / 'icons' / 'icon.icns').read_bytes()}
         files.update({contents + 'Resources/' + n: t for n, t in texts.items()})
+        # beside the app, at the zip's top, as RecompLauncher reads it (the app comes first: sign_app)
+        files['recomplauncher.json'] = (ROOT / 'recomplauncher.json').read_bytes()
         return files, contents + 'MacOS/' + platform.game, contents + 'MacOS/' + platform.launcher
     folder = 'DownhillRevived-%s/' % version
     files = {folder + platform.launcher: launcher, folder + platform.game: game}
     files.update({folder + n: t for n, t in texts.items()})
+    files[folder + 'recomplauncher.json'] = (ROOT / 'recomplauncher.json').read_bytes()
     if platform.key == 'win':
         files[folder + 'dxcompiler.dll'] = dxc.dll('x64').read_bytes()
     return files, folder + platform.game, folder + platform.launcher
@@ -660,6 +724,246 @@ def sign_app(app):
             sys.exit('%s failed:\n%s' % (' '.join(cmd[:2]), r.stderr[-2000:]))
     print('signed ad hoc: %s' % app)
     return True
+
+
+def names_server_or_path(content, settings):
+    """True when a packaged file (not the game, which exe_problems checks) names a server other than the
+    official one, or a local path. The text files may show the official server and example.org addresses,
+    nothing else. In the launcher the Rust string constants sit back to back
+    ("wss://dhd.skuza.appwss://ws://"); no host holds a scheme, so each scheme starts a new address. A
+    bare "ws://" constant may also run into the next strings (Linux: "ws://lobbiesminVersion..."): a
+    server address has a dot or a port, or is localhost, so a run of letters without either is not
+    one. The official address may run into the next constant the same way ("wss://dhd.skuza.appnamedhd":
+    dhd_settings' keys): its host followed by letters with no dot or port is still the official one."""
+    split = re.sub(rb'(?=(?:wss?|https?)://)', b'\0', content)
+    hosts = set(h.lower().rstrip(b'.') for h in re.findall(rb'wss?://([A-Za-z0-9.:-]+)', split))
+    hosts = {OFFICIAL_HOST if h.startswith(OFFICIAL_HOST) and re.fullmatch(rb'[a-z0-9]*', h[len(OFFICIAL_HOST):])
+             else h for h in hosts} - {b'races.example.org', OFFICIAL_HOST}
+    hosts = {h for h in hosts if b'.' in h or b':' in h or h.startswith(b'localhost')}
+    return bool(hosts or other_hosts(content) or any(
+        s.lower() in content.lower() for s in FORBIDDEN + sorted(server_strings(settings))))
+
+
+# Release files kept beside the published ones, never published (not in SHA256SUMS): the symbols that
+# name the code addresses of players' crash reports (finding 152)
+KEPT_SUFFIXES = ('.map', '.debug.so')
+
+
+def write_sums(folder, version):
+    """SHA256SUMS in folder: every release file of version there (DownhillRevived-<version>-*, but the
+    symbols, KEPT_SUFFIXES, which are kept, not published) and latest.json, as `sha256sum` prints them."""
+    names = sorted(p.name for p in folder.glob('DownhillRevived-%s-*' % version)
+                   if p.is_file() and not p.name.endswith(KEPT_SUFFIXES)) + (['latest.json'] if (folder / 'latest.json').exists() else [])
+    (folder / 'SHA256SUMS').write_text(''.join('%s  %s\n' % (hashlib.sha256((folder / n).read_bytes()).hexdigest(), n)
+                                               for n in names), encoding='utf-8', newline='\n')
+    return names
+
+
+def gnu_build_id(data):
+    """An ELF file's GNU build ID in hex (its NT_GNU_BUILD_ID note: name size 4, a descriptor of 8 to
+    64 bytes, type 3, "GNU"), '' without one."""
+    m = re.search(rb'\x04\x00\x00\x00([\x08-\x40])\x00\x00\x00\x03\x00\x00\x00GNU\x00', data)
+    return data[m.end():m.end() + m.group(1)[0]].hex() if m else ''
+
+
+def keep_android_symbols(apk_lib, out):
+    """build_host64.py's unstripped libmain.debug.so beside the release APK out, as
+    DownhillRevived-<version>-android-libmain.debug.so, when its build ID is apk_lib's (the APK's
+    libmain.so: --apk may name an APK of another build); the path kept, or None."""
+    debug = ROOT / 'build' / 'android' / 'libmain.debug.so'
+    wanted = gnu_build_id(apk_lib)
+    if not wanted or not debug.is_file() or gnu_build_id(debug.read_bytes()) != wanted:
+        print('  note: no libmain.debug.so with build ID %s; native crash frames of this APK can\'t be named'
+              % (wanted or '(none)'))
+        return None
+    kept = out.with_name(out.name.replace('-experimental.apk', '-libmain.debug.so'))
+    shutil.copyfile(debug, kept)
+    print('  symbols %s (build ID %s; keep it, never publish it: it names the libmain.so+0x... frames of '
+          'players\' crash reports)' % (kept, wanted))
+    return kept
+
+
+def android_release(a, platform, out, manifest_path, page):
+    """--platform android: the release APK into out (see the module's doc); returns 0."""
+    sys.path.insert(0, str(ROOT / 'port' / 'android'))
+    import build_apk  # noqa: E402
+    name, code = build_apk.version()
+    if name != a.version:
+        sys.exit('build_apk.py reads version %s, not %s' % (name, a.version))
+    if a.apk:
+        apk = a.apk.resolve()
+    else:
+        notices = rust_notices(platform)
+        texts = WORK / 'android-assets'
+        if texts.exists():
+            shutil.rmtree(texts)
+        texts.mkdir(parents=True)
+        (texts / 'LICENSE.txt').write_bytes(lf(ROOT / 'LICENSE'))
+        (texts / 'THIRD-PARTY-NOTICES.txt').write_bytes(lf((RELEASE / 'THIRD-PARTY-NOTICES.txt').read_bytes().rstrip()
+                                                          + b'\n\n' + notices.encode('utf-8')))
+        cmd = [sys.executable, str(ROOT / 'port' / 'android' / 'build_apk.py'), '--release', '--wasm', str(a.wasm.resolve()),
+               '--jobs', str(a.jobs), '--assets', str(texts)] + (['--new-signing-key'] if a.new_signing_key else [])             + (['--pgo-use', str(a.pgo_use.resolve())] if a.pgo_use else [])
+        print('building: ' + ' '.join(cmd), flush=True)
+        if subprocess.run(cmd).returncode:
+            sys.exit('build_apk.py --release failed')
+        apk = build_apk.OUT / build_apk.release_apk_name(name)
+    if not apk.is_file():
+        sys.exit('%s: no such APK' % apk)
+    problems, facts = build_apk.check_release(apk, name, code, a.new_signing_key)
+    elf = a.elf.read_bytes()
+    rsp = build_apk.OUT / 'work' / 'link.rsp'   # build_host64.py's: the Rust library linked into libmain.so
+    rust_libs = [Path(x.strip().strip('"')) for x in rsp.read_text(encoding='utf-8').splitlines()
+                 if x.strip().strip('"').endswith('libdhd_render.a')] if rsp.exists() else []
+    if not rust_libs:
+        print('note: no Rust library named in %s: its bytes are not exempt from the retail scan' % rsp)
+    work = WORK / 'android-check'
+    work.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(apk) as z:
+        entries = z.namelist()
+        for need in ('lib/arm64-v8a/libmain.so', 'lib/arm64-v8a/libSDL3.so', 'assets/LICENSE.txt',
+                     'assets/THIRD-PARTY-NOTICES.txt', 'classes.dex', 'AndroidManifest.xml'):
+            if need not in entries:
+                problems.append('no %s in the APK' % need)
+        for path in entries:
+            content, file_name = z.read(path), path.rsplit('/', 1)[-1]
+            if GAME_DATA.search(file_name):
+                problems.append('%s looks like game data' % path)
+            if path.startswith('lib/'):
+                if not path.startswith('lib/arm64-v8a/') or binary_kind(content) != platform.kind:
+                    problems.append('%s is not an arm64 library' % path)
+            if path == 'lib/arm64-v8a/libmain.so':
+                if b'dhd-port %s ' % a.version.encode() not in content:
+                    problems.append('libmain.so was not built with version %s' % a.version)
+                (work / 'libmain.so').write_bytes(content)
+                problems += ['libmain.so: ' + p for p in exe_problems(work / 'libmain.so', server_strings(a.settings))]
+            elif names_server_or_path(content, a.settings):
+                problems.append('%s names a server or a local path' % path)
+            runs = game_data_runs(content, elf, rust_libs if path.endswith('libmain.so') else [])
+            problems += ['%s holds game data at +0x%X: %d bytes = %s' % (path, at, n, scan_retail.elf_place(elf, e))
+                         for at, e, n in runs[:20]]
+    if problems:
+        sys.exit('%s is not fit to publish:\n  %s' % (apk, '\n  '.join(problems[:40])))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(apk, out)
+    with zipfile.ZipFile(out) as z:
+        keep_android_symbols(z.read('lib/arm64-v8a/libmain.so'), out)
+    apk_hash = hashlib.sha256(out.read_bytes()).hexdigest()
+    url = (a.base_url.rstrip('/') + '/' + out.name if a.base_url
+           else '%s/download/v%s/%s' % (RELEASES, a.version, out.name))
+    done = write_manifest(manifest_path, a.version, {'android': {'url': url, 'sha256': apk_hash, 'size': out.stat().st_size}},
+                          page)
+    sums = write_sums(out.parent, a.version)
+    print('%s (%d KB) sha256 %s' % (out, out.stat().st_size // 1024, apk_hash))
+    print('  %s; signed by %s, certificate SHA-256 %s (schemes %s); native code %s; not debuggable'
+          % (facts['badging'], facts['signer_dn'], facts['signer_sha256'], ' '.join(facts['schemes']), facts['native_code']))
+    if facts['new_signer']:
+        print(build_apk.NEW_SIGNER_NOTE % facts['signer_sha256'])
+    print('  %s: version %s, %s; platforms %s' % (manifest_path, a.version, url, ', '.join(done)))
+    print('  %s: %s' % (out.parent / 'SHA256SUMS', ', '.join(sums)))
+    return 0
+
+
+def ios_release(a, platform, out, manifest_path, page):
+    """--platform ios (finding 224, experimental, on a Mac): the unsigned IPA (port/ios/build_ios.py
+    --unsigned from --core, wasm2c's core_*.c, or --wasm; or a ready one, --ipa) into out, with
+    LICENSE.txt and THIRD-PARTY-NOTICES.txt in the app; checked as the APK is (no game data, the
+    version, no other server or local path, no retail bytes but the source's own; and port/ios/ipa_audit.py
+    on every member, as package_unsigned.py runs it: no signature or provisioning file, no Mach-O with a
+    code signature or one that can't be read, no home folder, device, team or DHD_IPA_PRIVATE literal;
+    finding 227); latest.json's "ios" entry and SHA256SUMS. Players sign it themselves when
+    they install it (docs/PLAYING.md)."""
+    sys.path.insert(0, str(ROOT / 'port' / 'ios'))
+    import build_ios  # noqa: E402
+    import ipa_audit  # noqa: E402  (the same audit package_unsigned.py runs, finding 227)
+    identity = ipa_audit.identity_patterns()
+    if build_ios.version()[0] != a.version:
+        sys.exit('build_ios.py reads version %s, not %s' % (build_ios.version()[0], a.version))
+    notices = rust_notices(platform)
+    if a.ipa:
+        ipa = a.ipa.resolve()
+    else:
+        if sys.platform != 'darwin':
+            sys.exit('--platform ios builds on a Mac with Xcode (or pass a ready --ipa)')
+        modules = [str(m.resolve()) for m in (a.core or [a.wasm])]
+        cmd = [sys.executable, str(ROOT / 'port' / 'ios' / 'build_ios.py'), '--unsigned', '--rebuild-core',
+               '--jobs', str(a.jobs), '--wasm', *modules]
+        print('building: ' + ' '.join(cmd), flush=True)
+        if subprocess.run(cmd).returncode:
+            sys.exit('build_ios.py --unsigned failed')
+        ipa = build_ios.OUT / ('DownhillRevived-%s-unsigned.ipa' % a.version)
+    if not ipa.is_file():
+        sys.exit('%s: no such IPA' % ipa)
+    elf = a.elf.read_bytes()
+    core_lib = ROOT / 'build' / 'host64-ios' / 'libdhd_ios.a'   # the Rust library and SDL3 are inside it
+    libraries = [core_lib] if core_lib.is_file() else []
+    problems, apps = [], set()
+    work = WORK / 'ios-check'
+    work.mkdir(parents=True, exist_ok=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    staged = out.with_name(out.name + '.part')
+    with zipfile.ZipFile(ipa) as z, zipfile.ZipFile(staged, 'w', zipfile.ZIP_DEFLATED) as w:
+        for info in z.infolist():
+            path, content = info.filename, z.read(info)
+            parts = path.split('/')
+            if parts[0] != 'Payload' or len(parts) < 2 or not parts[1].endswith('.app'):
+                problems.append('%s is outside Payload/<app>.app' % path)
+                continue
+            apps.add(parts[1])
+            file_name = parts[-1]
+            if not info.is_dir() and GAME_DATA.search(file_name):
+                problems.append('%s looks like game data' % path)
+            if info.is_dir() and parts[-2:-1] == ['_CodeSignature'] or (info.external_attr >> 16) & 0o170000 == 0o120000:
+                problems.append('%s: a signature folder or a symbolic link (the IPA must be unsigned, every member verifiable)' % path)
+            if not info.is_dir():
+                # every member, the executable, frameworks and dylibs included: no signature or
+                # provisioning file, no signed or unreadable Mach-O, no builder's identity in its
+                # name or its bytes
+                problems += ipa_audit.member_problems(path, content, identity)
+            else:
+                problems += ipa_audit.name_problems(path, identity)   # a folder's name too
+            game = path == 'Payload/%s/%s' % (parts[1], platform.game)
+            if game:
+                if binary_kind(content) != platform.kind:
+                    problems.append('%s is not an arm64 Mach-O' % path)
+                if b'dhd-port %s ' % a.version.encode() not in content:
+                    problems.append('%s was not built with version %s' % (path, a.version))
+                (work / 'game').write_bytes(content)
+                problems += ['%s: %s' % (platform.game, p) for p in exe_problems(work / 'game', server_strings(a.settings))]
+            elif not info.is_dir() and names_server_or_path(content, a.settings):
+                problems.append('%s names a server or a local path' % path)
+            if not info.is_dir():
+                runs = game_data_runs(content, elf, libraries if game else [])
+                problems += ['%s holds game data at +0x%X: %d bytes = %s' % (path, at, n, scan_retail.elf_place(elf, e))
+                             for at, e, n in runs[:20]]
+            if len(parts) == 3 and file_name in ('LICENSE.txt', 'THIRD-PARTY-NOTICES.txt'):
+                continue   # the app's own copies (build_ios.py): the release's, with the Rust crates' notices, below
+            w.writestr(info, content)
+        if len(apps) != 1:
+            problems.append('the IPA holds %d apps, not one' % len(apps))
+        else:
+            app = 'Payload/%s/' % apps.pop()
+            texts = (('LICENSE.txt', lf(ROOT / 'LICENSE')),
+                     ('THIRD-PARTY-NOTICES.txt', lf((RELEASE / 'THIRD-PARTY-NOTICES.txt').read_bytes().rstrip()
+                                                    + b'\n\n' + notices.encode('utf-8'))))
+            for name, data in texts:
+                problems += ipa_audit.member_problems(app + name, data, identity)   # what this tool adds, too
+                info = zipfile.ZipInfo(app + name)
+                info.create_system, info.external_attr = 3, 0o100644 << 16
+                w.writestr(info, data)
+    if problems:
+        staged.unlink()
+        sys.exit('%s is not fit to publish:\n  %s' % (ipa, '\n  '.join(problems[:40])))
+    os.replace(staged, out)
+    ipa_hash = hashlib.sha256(out.read_bytes()).hexdigest()
+    url = (a.base_url.rstrip('/') + '/' + out.name if a.base_url
+           else '%s/download/v%s/%s' % (RELEASES, a.version, out.name))
+    done = write_manifest(manifest_path, a.version, {'ios': {'url': url, 'sha256': ipa_hash, 'size': out.stat().st_size}},
+                          page)
+    sums = write_sums(out.parent, a.version)
+    print('%s (%d KB) sha256 %s; unsigned' % (out, out.stat().st_size // 1024, ipa_hash))
+    print('  %s: version %s, %s; platforms %s' % (manifest_path, a.version, url, ', '.join(done)))
+    print('  %s: %s' % (out.parent / 'SHA256SUMS', ', '.join(sums)))
+    return 0
 
 
 def write_manifest(path, version, entries, page):
@@ -701,17 +1005,34 @@ def main():
                     help="only add these latest.json files' platforms (same version) to the one beside --out")
     ap.add_argument('--settings', type=Path, help="a dhd.ini whose server line must not be in the package")
     ap.add_argument('--elf', type=Path, default=ROOT / 'iso' / 'SCUS_971.77', help='your retail ELF, for the game-data scan')
+    ap.add_argument('--no-installer', action='store_true', help='only the zip: no Windows installer, AppImage or DMG')
+    ap.add_argument('--apk', type=Path, help='android: a ready build_apk.py --release APK (default: build it)')
+    ap.add_argument('--pgo-use', type=Path, metavar='PROFDATA',
+                    help="android: build libmain.so with this merged profile (build_apk.py's --pgo-use)")
+    ap.add_argument('--new-signing-key', action='store_true',
+                    help='android: a deliberate key change: accept a signer other than build_apk.RELEASE_CERT_SHA256')
+    ap.add_argument('--ipa', type=Path, help='ios: a ready build_ios.py --unsigned IPA (default: build it)')
+    ap.add_argument('--core', type=Path, nargs='+', metavar='CORE_C',
+                    help="ios: wasm2c's core_*.c from the Windows build (core.h, core-impl.h beside them) instead of --wasm")
+    ap.add_argument('--sums', action='store_true', help='only write SHA256SUMS again in the release folder')
     a = ap.parse_args()
     platform = PLATFORMS[a.platform]
+    if a.pgo_use and (platform.key != 'android' or a.apk or a.merge or a.sums):
+        sys.exit('--pgo-use is for building the APK: --platform android without --apk, --merge or --sums')
+    if a.pgo_use and not a.pgo_use.is_file():
+        sys.exit('%s: no such profile' % a.pgo_use)
     version = header_version()
     if a.version and a.version != version:
         sys.exit('--version %s, but port/include/version.h says %s (the exe reports that one); bump the header '
                  'and build again' % (a.version, version))
     a.version = version
-    if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', a.version):
-        sys.exit('version %r: MAJOR.MINOR.PATCH digits only (the updater and the server compare them)' % a.version)
+    # a prerelease's "-suffix" too (0.7.14-p2p-test1): the updaters order it before its release
+    if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?', a.version):
+        sys.exit("version %r: MAJOR.MINOR.PATCH, or a prerelease's MAJOR.MINOR.PATCH-suffix (the updaters and the "
+                 "server compare them)" % a.version)
     name = 'DownhillRevived-%s' % a.version
-    out = (a.out or ROOT / 'build' / 'release' / ('%s-%s.zip' % (name, platform.zip_tag))).resolve()
+    suffix = '.apk' if platform.key == 'android' else '.ipa' if platform.key == 'ios' else '.zip'
+    out = (a.out or ROOT / 'build' / 'release' / ('%s-%s%s' % (name, platform.zip_tag, suffix))).resolve()
     if (ROOT / 'build').resolve() not in out.parents or out.drive.upper() == 'C:':
         sys.exit('the zip goes under build/ (never tracked, never on C:)')
     manifest_path = out.with_name('latest.json')
@@ -723,6 +1044,10 @@ def main():
                 sys.exit('%s: version %s with platforms needed (it has %s)' % (other, a.version, m.get('version')))
             done = write_manifest(manifest_path, a.version, m['platforms'], page)
         print('%s: version %s, %s' % (manifest_path, a.version, ', '.join(done)))
+        print('%s: %s' % (out.with_name('SHA256SUMS'), ', '.join(write_sums(out.parent, a.version))))
+        return 0
+    if a.sums:
+        print('%s: %s' % (out.with_name('SHA256SUMS'), ', '.join(write_sums(out.parent, a.version))))
         return 0
     changes = source_changes()
     if changes:
@@ -730,6 +1055,10 @@ def main():
                  + '\n  '.join(changes[:20]))
     if not a.elf.exists():
         sys.exit('%s: the retail ELF is needed to check that no game data is packaged' % a.elf)
+    if platform.key == 'android':
+        return android_release(a, platform, out, manifest_path, page)
+    if platform.key == 'ios':
+        return ios_release(a, platform, out, manifest_path, page)
     notices = rust_notices(platform)  # before the build: a crate with an unusable licence stops it early
 
     if a.game:
@@ -751,6 +1080,7 @@ def main():
             import sdl3  # noqa: E402
             sdl_lib, sdl_include = sdl3.build(sdl3.X64_TARGET)
         exe = build_exe(wasm, Path(sdl_lib).resolve(), Path(sdl_include).resolve(), a.jobs)
+    require_release_split(exe.parent)
     data = exe.read_bytes()
     if binary_kind(data) != platform.kind:
         sys.exit('%s is not a %s executable (%s)' % (exe, platform.kind, binary_kind(data) or 'unknown'))
@@ -789,12 +1119,14 @@ def main():
 
     files, game_path, launcher_path = layout(platform, a.version, launcher_data, data, notices)
     executables = {game_path, launcher_path}
+    # Files only the installer adds (Windows: installed.txt), checked as the package's own are.
+    extra = installers.extra_files(platform.key)
     # Static libraries linked in: their bytes may match the ELF by chance (game_data_runs).
     linked = {game_path: rust_libs, launcher_path: build_launcher.native_libraries(launcher)}
     # Third-party binaries: the publisher's exact bytes (see the module's doc).
     third_party = {p: dxc.DLL_SHA256['x64'] for p in files if p.endswith('/dxcompiler.dll')}
     elf = a.elf.read_bytes()
-    for path, content in files.items():
+    for path, content in list(files.items()) + list(extra.items()):
         file_name = path.rsplit('/', 1)[-1]
         if GAME_DATA.search(file_name):
             sys.exit('%s looks like game data; not packaged' % file_name)
@@ -806,27 +1138,16 @@ def main():
         if runs:
             sys.exit('%s holds game data (runs of the retail ELF):\n  %s' % (file_name, '\n  '.join(
                 '+0x%X: %d bytes = %s' % (at, n, scan_retail.elf_place(elf, e)) for at, e, n in runs[:20])))
-        # the text files may show the official server and example.org addresses, nothing else. In the
-        # launcher the Rust string constants sit back to back ("wss://dhd.skuza.appwss://ws://"); no host
-        # holds a scheme, so each scheme starts a new address. A bare "ws://" constant may also run into
-        # the next strings (Linux: "ws://lobbiesminVersion..."): a server address has a dot or a port,
-        # or is localhost, so a run of letters without either is not one. The official address may run
-        # into the next constant the same way ("wss://dhd.skuza.appnamedhd": dhd_settings' keys): its
-        # host followed by letters with no dot or port is still the official one.
-        split = re.sub(rb'(?=(?:wss?|https?)://)', b'\0', content)
-        hosts = set(h.lower().rstrip(b'.') for h in re.findall(rb'wss?://([A-Za-z0-9.:-]+)', split))
-        hosts = {OFFICIAL_HOST if h.startswith(OFFICIAL_HOST) and re.fullmatch(rb'[a-z0-9]*', h[len(OFFICIAL_HOST):])
-                 else h for h in hosts} - {b'races.example.org', OFFICIAL_HOST}
-        hosts = {h for h in hosts if b'.' in h or b':' in h or h.startswith(b'localhost')}
-        if path != game_path and (hosts or other_hosts(content) or any(
-                s.lower() in content.lower() for s in FORBIDDEN + sorted(server_strings(a.settings)))):
+        if path != game_path and names_server_or_path(content, a.settings):
             sys.exit('%s names a server or a local path; not packaged' % file_name)
 
     # The same files unzipped, to try before publishing: Windows' in build/release/<name>/ as always.
     stage = out.parent if platform.key == 'win' else out.with_suffix('')
     for top in sorted({p.split('/')[0] for p in files}):
-        if (stage / top).exists():
+        if (stage / top).is_dir():
             shutil.rmtree(stage / top)
+        elif (stage / top).exists():  # the mac zip's recomplauncher.json
+            (stage / top).unlink()
     for path, content in files.items():
         (stage / path).parent.mkdir(parents=True, exist_ok=True)
         (stage / path).write_bytes(content)
@@ -866,12 +1187,31 @@ def main():
         commit[:9]))
     if platform.key == 'win':
         print('  imports (all Windows DLLs): %s' % ', '.join(imported_dlls(exe)))
+        # dhd.log's crash stacks are rvas into this exe: its link map names them (crash_stack.py)
+        link_map = exe.with_name('dhd64.map')
+        if link_map.exists():
+            shutil.copyfile(link_map, out.with_suffix('.map'))
+            print('  link map %s (keep it: crash_stack.py reads players\' crash stacks with it)' % out.with_suffix('.map'))
+        else:
+            print('  note: no %s; players\' crash stacks of this build can\'t be read' % link_map)
     else:
         print('  libraries (all %s\'s own): %s' % (platform.name, ', '.join(needed_libraries(exe, platform.kind))))
     if platform.key == 'linux':
         for label, path in ((platform.game, exe), (platform.launcher, launcher)):
             print('  %s needs %s' % (label, ', '.join('%s_%s' % (n, '.'.join(map(str, max(v))))
                                                      for n, v in sorted(symbol_versions(path).items()))))
+    # The installer for a first install (finding 125): the same checked files (installers.py)
+    if not a.no_installer:
+        if platform.key == 'mac' and not signed:
+            print('note: no DMG: the app is not signed (a DMG is made on a Mac)')
+        else:
+            made = installers.make(platform, a.version, files, extra, stage, out, executables,
+                                   server_strings(a.settings), elf, linked, manifest_path if signed else None,
+                                   zip_url.rsplit('/', 1)[0], page)
+            for path in made:
+                print('  installer %s (%d KB) sha256 %s' % (path, path.stat().st_size // 1024,
+                                                            hashlib.sha256(path.read_bytes()).hexdigest()))
+    print('  %s: %s' % (out.with_name('SHA256SUMS'), ', '.join(write_sums(out.parent, a.version))))
     return 0
 
 

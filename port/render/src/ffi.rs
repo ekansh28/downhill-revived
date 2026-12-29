@@ -18,7 +18,16 @@ use std::ffi::{c_char, c_void};
 use std::sync::Arc;
 
 fn log_err(export: &str, message: &str) {
+    log_err_asked(export, message, 0);
+}
+
+/// `log_err`, and for an out-of-memory error the memory line (`crate::memory::failed`, finding
+/// 281) with the bytes asked (0: not known).
+fn log_err_asked(export: &str, message: &str, asked: u64) {
     crate::host::log(&format!("dhd_render: {export}: {message}"));
+    if message.to_ascii_lowercase().contains("out of memory") {
+        crate::memory::failed(export, asked);
+    }
 }
 
 fn gpu_or_log(export: &str) -> Option<&'static crate::device::Gpu> {
@@ -98,29 +107,30 @@ const _: dhdr_version_fn = dhdr_version;
 pub unsafe extern "C" fn dhdr_device_init(d: *const DhdrDeviceDesc) -> i32 {
     const E: &str = "dhdr_device_init";
     let _g = Guard::enter(E);
+    // The descriptor first, even when the device exists: in the browser dhdr_web_init makes it
+    // before the core's first call, so a core built against another ABI is refused here too.
+    // SAFETY: C passes NULL or a DhdrDeviceDesc.
+    let Some(d) = (unsafe { d.as_ref() }) else {
+        log_err(E, "NULL descriptor");
+        crate::device::fail();
+        return 0;
+    };
+    if d.size as usize != std::mem::size_of::<DhdrDeviceDesc>() || d.abi != DHDR_ABI_VERSION {
+        log_err(E, &format!("descriptor size {} abi {}; this library is abi {} size {}", d.size, d.abi,
+                            DHDR_ABI_VERSION, std::mem::size_of::<DhdrDeviceDesc>()));
+        crate::device::fail();
+        return 0;
+    }
     if crate::device::gpu().is_some() {
         return 1;
     }
     #[cfg(target_arch = "wasm32")]
     {
         // The device is made by the async dhdr_web_init; this only reports it.
-        let _ = d;
         0
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        // SAFETY: C passes NULL or a DhdrDeviceDesc.
-        let Some(d) = (unsafe { d.as_ref() }) else {
-            log_err(E, "NULL descriptor");
-            crate::device::fail();
-            return 0;
-        };
-        if d.size as usize != std::mem::size_of::<DhdrDeviceDesc>() || d.abi != DHDR_ABI_VERSION {
-            log_err(E, &format!("descriptor size {} abi {}; this library is abi {} size {}", d.size, d.abi,
-                                DHDR_ABI_VERSION, std::mem::size_of::<DhdrDeviceDesc>()));
-            crate::device::fail();
-            return 0;
-        }
         let dxc_path = if d.dxc_path.is_null() {
             None
         } else {
@@ -135,7 +145,9 @@ pub unsafe extern "C" fn dhdr_device_init(d: *const DhdrDeviceDesc) -> i32 {
             }
         };
         let o = crate::device::DeviceOptions { flags: d.flags, vendor_id: d.vendor_id, device_id: d.device_id,
-                                               log_level: d.log_level, dxc_path };
+                                               log_level: d.log_level, dxc_path,
+                                               // SAFETY: a non-NULL window is a DhdrWindow (the header).
+                                               window: unsafe { d.window.as_ref() }.copied() };
         crate::device::init(&o) as i32
     }
 }
@@ -323,6 +335,8 @@ const _: dhdr_surface_create_fn = dhdr_surface_create;
 const _: dhdr_surface_destroy_fn = dhdr_surface_destroy;
 const _: dhdr_surface_usage_fn = dhdr_surface_usage;
 const _: dhdr_present_exact_fn = dhdr_present_exact;
+const _: dhdr_surface_counter_fn = dhdr_surface_counter;
+const _: dhdr_surface_touch_fn = dhdr_surface_touch;
 const _: dhdr_surface_present_fn = dhdr_surface_present;
 
 /// # Safety
@@ -401,11 +415,31 @@ pub unsafe extern "C" fn dhdr_present_exact(s: *mut DhdrSurface, x: *mut DhdrExa
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn dhdr_surface_counter(s: *mut DhdrSurface, enabled: i32, server_ms: i32, race_ms: i32, riders_ms: i32, seconds: f64) {
+    const E: &str = "dhdr_surface_counter";
+    let _g = Guard::enter(E);
+    // SAFETY: the caller owns a live surface, as for surface_present.
+    unsafe { surface(s, E) }.with(E, |s| s.counter.update(enabled != 0, [server_ms, race_ms, riders_ms], seconds));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dhdr_surface_touch(s: *mut DhdrSurface, items: *const f32, count: u32, width_mm: f32, height_mm: f32) {
+    const E: &str = "dhdr_surface_touch";
+    let _g = Guard::enter(E);
+    let floats = count as usize * crate::present::touch::ITEM_FLOATS;
+    // SAFETY: the caller passes `count` shapes of ITEM_FLOATS floats each (or none).
+    let items: &[f32] = if items.is_null() || count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(items, floats) } };
+    // SAFETY: as surface_present.
+    unsafe { surface(s, E) }.with(E, |s| s.touch.set(items, width_mm, height_mm));
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn dhdr_surface_present(s: *mut DhdrSurface) {
     const E: &str = "dhdr_surface_present";
     let _g = Guard::enter(E);
     // SAFETY: as surface().
     unsafe { surface(s, E) }.with(E, |s| {
+        s.draw_overlays();
         // The present test-hook point: the frame, read back before it is presented.
         #[cfg(feature = "test-hooks")]
         if s.usage() & DHDR_SURFACE_COPY_SRC != 0 {
@@ -479,7 +513,7 @@ pub unsafe extern "C" fn dhdr_texture_create(rgba: *const u32, w: u32, h: u32) -
     match Tex::create(gpu, rgba, w, h) {
         Ok(t) => crate::native::texture_handle(Arc::new(t)),
         Err(e) => {
-            log_err(E, &e);
+            log_err_asked(E, &e, w as u64 * h as u64 * 4);
             std::ptr::null_mut()
         }
     }

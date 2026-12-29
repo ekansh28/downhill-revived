@@ -3,12 +3,18 @@
 //! the game. The front end is ../ui; everything that touches files, network or processes is here.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod controls;
 mod disc;
+#[cfg(windows)]
+mod dlss;
 mod game;
+#[cfg(windows)]
+mod reflex;
+mod log;
+mod scale;
 mod update;
 
 use serde::Serialize;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,8 +25,9 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
 const VERSION: &str = env!("DHD_VERSION");
-const DISCORD: &str = "https://discord.gg/XrSeTyzfr2";
-const KOFI: &str = "https://ko-fi.com/skuza";
+unsafe extern "C" {
+    fn dhd_launcher_link(url: *const std::ffi::c_char) -> *const std::ffi::c_char;
+}
 
 struct App {
     place: game::Place,
@@ -32,11 +39,49 @@ struct App {
     disc_check: AtomicU64,
 }
 
+/// What this launcher can do, for the page (port/launcher/BRIDGE.md, "Capabilities"; finding 225):
+/// a window with its own buttons, the PC's settings and bindings, the race server's status, updates
+/// it installs itself, patch notes, and a game it waits for (and may close); on Windows also the
+/// choice of graphics API (Direct3D 12 or Vulkan, finding 284).
+#[cfg(windows)]
+const CAPS: &[&str] = &["window", "pc-settings", "bindings", "server", "install-update", "patch-notes", "close-game", "graphics-api"];
+#[cfg(not(windows))]
+const CAPS: &[&str] = &["window", "pc-settings", "bindings", "server", "install-update", "patch-notes", "close-game"];
+
+/// CAPS, but started by RecompLauncher (game::updated_by_recomplauncher): its updates are
+/// RecompLauncher's, so no update check, installs or patch notes here ("managed-updates").
+fn caps() -> Vec<&'static str> {
+    let mut caps = CAPS.to_vec();
+    if game::updated_by_recomplauncher() {
+        caps.retain(|c| !matches!(*c, "install-update" | "patch-notes"));
+        caps.push("managed-updates");
+    }
+    #[cfg(windows)]
+    {
+        use dhd_settings::experimental as flags;
+        for (enabled, cap) in [
+            (flags::REFLEX2, "frame-warp"),
+            (flags::DLSS || flags::DLAA, "dlss"),
+            (flags::DLSS_NR, "dlss-nr"),
+            (flags::DLSS_FG, "dlss-fg"),
+            (flags::NR_COMPAT && dlss::supports_nr_scale(), "nr-scale"),
+        ] {
+            if enabled {
+                caps.push(cap);
+            }
+        }
+    }
+    caps
+}
+
 #[derive(Serialize)]
 struct Snapshot {
     version: &'static str,
-    /// Every setting's value: dhd.ini's, else the player's default (dhd_settings).
-    settings: BTreeMap<&'static str, String>,
+    caps: Vec<&'static str>,
+    native_window_controls: bool,
+    /// Every setting's value: dhd.ini's, else the player's default (dhd_settings::launcher, the
+    /// same JSON a phone's bridge returns).
+    settings: serde_json::Value,
     game_found: bool,
     running: bool,
     /// Why dhd.ini's disc image can't be used, when it names one and the game would refuse it.
@@ -45,25 +90,11 @@ struct Snapshot {
     texture_pack: bool,
     /// Seconds played in all (saves/playtime.txt).
     played: u64,
-}
-
-/// A setting as the settings tabs offer it (dhd_settings' table): its default and its choices as
-/// [value, label] pairs (none for a text setting).
-#[derive(Serialize)]
-struct SettingInfo {
-    key: &'static str,
-    default: &'static str,
-    choices: Vec<[&'static str; 2]>,
-    /// A text setting's own rule: the rider name's (dhd_settings::name), else none.
-    rule: Option<TextRule>,
-}
-
-/// What a text field keeps while the player types, and the rule in words for its hint.
-#[derive(Serialize)]
-struct TextRule {
-    letters: &'static str,
-    max: usize,
-    hint: &'static str,
+    /// The resolution scale the last run drew at and how far its GPU goes (dhd.log); None when no
+    /// run has said yet.
+    scale: Option<scale::ScaleReport>,
+    /// The last run had no graphics acceleration: a software adapter (dhd.log, finding 262).
+    software_gpu: bool,
 }
 
 #[derive(Serialize)]
@@ -135,7 +166,14 @@ fn add_played(place: &game::Place, since: &mut Instant) {
 #[tauri::command]
 fn snapshot(app: State<App>) -> Snapshot {
     let ini = dhd_settings::read(&app.place.settings()).unwrap_or_default();
-    let settings: BTreeMap<_, _> = dhd_settings::SETTINGS.iter().map(|s| (s.key, ini.value(s.key))).collect();
+    // A previous experimental build may have saved hidden options. They must
+    // neither disable AA and manual scale nor trigger a runtime progress banner.
+    let mut settings: serde_json::Value = serde_json::from_str(&dhd_settings::launcher::values_json(&ini)).expect("the settings' JSON");
+    for s in dhd_settings::SETTINGS {
+        if !dhd_settings::experimental::allowed(s.env, settings[s.key].as_str().unwrap_or_default()) {
+            settings[s.key] = s.default.into();
+        }
+    }
     let iso = ini.written("iso");
     let pack = ini
         .written("texture_pack")
@@ -143,31 +181,32 @@ fn snapshot(app: State<App>) -> Snapshot {
         .unwrap_or_else(|| app.place.data.join("textures").join("SCUS-97177").join("replacements"));
     Snapshot {
         version: VERSION,
+        caps: caps(),
+        native_window_controls: cfg!(target_os = "macos"),
         disc_problem: iso.and_then(|p| disc::problem(std::path::Path::new(&p))),
         texture_pack: std::fs::read_dir(pack).is_ok_and(|mut d| d.next().is_some()),
         game_found: app.place.exe().is_file(),
         running: app.game.lock().unwrap().is_some(),
         played: played(&app.place),
+        scale: scale::last_run(&app.place.data.join("dhd.log")),
+        software_gpu: scale::software_last_run(&app.place.data.join("dhd.log")),
         settings,
     }
 }
 
-/// Every setting's default and choices, for the settings tabs.
+/// Every setting's default, choices and (the rider name's) rule, for the settings tabs: the
+/// settings crate's JSON (dhd_settings::launcher), which a phone's bridge returns too.
 #[tauri::command]
-fn settings_schema() -> Vec<SettingInfo> {
-    dhd_settings::SETTINGS
-        .iter()
-        .map(|s| SettingInfo {
-            key: s.key,
-            default: s.default,
-            choices: s.choices.iter().map(|c| [c.value, c.label]).collect(),
-            rule: (s.key == "name").then_some(TextRule {
-                letters: dhd_settings::name::LETTERS,
-                max: dhd_settings::name::MAX,
-                hint: dhd_settings::name::RULE,
-            }),
-        })
-        .collect()
+fn settings_schema() -> serde_json::Value {
+    let mut schema: serde_json::Value = serde_json::from_str(&dhd_settings::launcher::schema_json()).expect("the settings' JSON");
+    for row in schema.as_array_mut().unwrap() {
+        if row["key"] == "dlss" {
+            row["choices"].as_array_mut().unwrap().retain(|choice| {
+                dhd_settings::experimental::allowed("DHD_DLSS", choice[0].as_str().unwrap())
+            });
+        }
+    }
+    schema
 }
 
 /// The rider name saved for what the player typed (dhd_settings::name::normalise; "": none).
@@ -182,7 +221,28 @@ fn save_setting(app: State<App>, key: String, value: String) -> Result<(), Strin
     save(&app.place, &key, &value)
 }
 
+/// The Controls tab's bindings (controls.rs): the keys, controller buttons and PS2 buttons.
+#[tauri::command]
+fn controls_schema() -> controls::Schema {
+    controls::schema()
+}
+
+/// The keyboard's and both controllers' layouts, as dhd.ini has them.
+#[tauri::command]
+fn controls_state(app: State<App>) -> controls::State {
+    controls::state(&app.place.settings())
+}
+
+/// One change to a layout, by the game's rules; saved when it changes something.
+#[tauri::command]
+fn controls_edit(app: State<App>, device: usize, edit: controls::Request, kind: i32) -> Result<controls::Answer, String> {
+    controls::edit(&app.place.settings(), device, &edit, kind, |k, v| save(&app.place, k, v))
+}
+
 fn save(place: &game::Place, key: &str, value: &str) -> Result<(), String> {
+    if dhd_settings::find(key).is_some_and(|s| !dhd_settings::experimental::allowed(s.env, value)) {
+        return Err("setting unavailable in this build".into());
+    }
     match dhd_settings::save(&place.settings(), key, value) {
         Ok(true) => Ok(()),
         Ok(false) => Err("settings are off (DHD_SETTINGS)".into()),
@@ -196,12 +256,32 @@ fn effective(place: &game::Place, key: &str) -> String {
     dhd_settings::read(&place.settings()).unwrap_or_default().effective(key, |n| std::env::var(n).ok())
 }
 
+/// The update check (update::check): dhd.ini's update_url when the player set one, else GitHub,
+/// else the online server's backup. A failure is the bottom bar's one line; launcher.log gets the
+/// technical errors, and a note when the backup answered.
+fn check_for_update(place: &game::Place) -> Result<Option<update::Release>, String> {
+    if game::updated_by_recomplauncher() {
+        return Err("RecompLauncher installs this game's updates.".into());
+    }
+    let own = effective(place, "update_url");
+    match update::check(Some(own.as_str()), update::platform(place), VERSION) {
+        Ok(checked) => {
+            if let Some(note) = checked.note {
+                log::line(&place.data, &note);
+            }
+            Ok(checked.release)
+        }
+        Err(e) => {
+            log::line(&place.data, &e.detail);
+            Err(e.say)
+        }
+    }
+}
+
 #[tauri::command]
-async fn check_update(app: State<'_, App>) -> Result<UpdateCheck, String> {
-    let source = Some(effective(&app.place, "update_url"))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| update::OFFICIAL_SOURCE.into());
-    let release = tauri::async_runtime::spawn_blocking(move || update::latest(&source))
+async fn check_update(handle: AppHandle) -> Result<UpdateCheck, String> {
+    let h = handle.clone();
+    let release = tauri::async_runtime::spawn_blocking(move || check_for_update(&h.state::<App>().place))
         .await
         .map_err(|e| e.to_string())??;
     let newer = release.as_ref().is_some_and(|r| update::newer(&r.version, VERSION));
@@ -211,31 +291,58 @@ async fn check_update(app: State<'_, App>) -> Result<UpdateCheck, String> {
 /// Installs the release, then starts the new launcher and ends this one.
 #[tauri::command]
 async fn install_update(handle: AppHandle, release: update::Release) -> Result<(), String> {
+    if game::updated_by_recomplauncher() {
+        return Err("RecompLauncher installs this game's updates.".into());
+    }
     let h = handle.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut last = 0u64;
-        update::install(&release, &h.state::<App>().place, |done, total| {
+        let place = &h.state::<App>().place;
+        update::install(&release, place, |done, total| {
             if done - last >= 256 * 1024 || done == total {
                 last = done;
                 let _ = h.emit("update-progress", Progress { done, total });
             }
         })
+        .map_err(|e| {
+            log::line(&place.data, &format!("update to {} failed: {}", release.version, e.detail));
+            e.say
+        })
     })
     .await
     .map_err(|e| e.to_string())??;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    std::process::Command::new(exe).spawn().map_err(|e| format!("updated, but can't restart: {e}"))?;
+    handle.state::<App>().place.relaunch().map_err(|e| format!("updated, but can't restart: {e}"))?;
     handle.exit(0);
     Ok(())
 }
 
 #[tauri::command]
-fn play(handle: AppHandle, app: State<App>) -> Result<(), String> {
+async fn play(handle: AppHandle, app: State<'_, App>) -> Result<Vec<&'static str>, String> {
+    #[cfg(not(windows))]
+    let unavailable = Vec::new();
+    #[cfg(windows)]
+    let (unavailable, nr_run) = {
+        let place = app.place.clone();
+        let h = handle.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let (mut missing, nr_run) = dlss::prepare(&place, |feature, done, total| {
+                let _ = h.emit("dlss-progress", (feature, Progress { done, total }));
+            });
+            if !reflex::prepare(&place) {
+                missing.push("row.warp");
+            }
+            (missing, nr_run)
+        }).await.map_err(|e| e.to_string())?
+    };
     let mut slot = app.game.lock().unwrap();
     if slot.is_some() {
-        return Ok(());
+        return Ok(unavailable);
     }
-    let child = app.place.start().map_err(|e| format!("can't start {}: {e}", game::GAME_EXE))?;
+    #[cfg(windows)]
+    let child = dlss::Run::start(nr_run.as_ref(), &app.place);
+    #[cfg(not(windows))]
+    let child = app.place.start();
+    let child = child.map_err(|e| format!("can't start {}: {e}", game::GAME_EXE))?;
     *slot = Some(child);
     app.starting.store(true, Ordering::Relaxed);
     let h = handle.clone();
@@ -254,6 +361,8 @@ fn play(handle: AppHandle, app: State<App>) -> Result<(), String> {
         };
         *slot = None;
         drop(slot);
+        #[cfg(windows)]
+        drop(nr_run);
         app.starting.store(false, Ordering::Relaxed);
         add_played(&app.place, &mut since);
         let code = status.and_then(game::exit_code);
@@ -268,7 +377,7 @@ fn play(handle: AppHandle, app: State<App>) -> Result<(), String> {
         }
         return;
     });
-    Ok(())
+    Ok(unavailable)
 }
 
 #[tauri::command]
@@ -355,12 +464,85 @@ async fn check_disc(handle: AppHandle) -> Result<OnlineCheck, String> {
 /// Only the project's own pages open from the launcher.
 #[tauri::command]
 fn open_link(handle: AppHandle, url: String) -> Result<(), String> {
-    let url = match url.as_str() { "discord" => DISCORD.to_string(), "kofi" => KOFI.to_string(), _ => url };
-    let allowed = ["https://discord.gg/", "https://ko-fi.com/skuza", "https://github.com/skuza-oss/", "https://downhill-revived.pages.dev/"];
-    if !allowed.iter().any(|a| url.starts_with(a)) {
-        return Err(format!("not opening {url}"));
-    }
+    let input = std::ffi::CString::new(url.as_str()).map_err(|_| "invalid link")?;
+    let resolved = unsafe { dhd_launcher_link(input.as_ptr()) };
+    if resolved.is_null() { return Err(format!("not opening {url}")); }
+    let url = unsafe { std::ffi::CStr::from_ptr(resolved) }.to_str().map_err(|_| "invalid link")?;
     handle.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
+
+/// `--play` (finding 134; a Steam shortcut's launch option, a desktop shortcut): the game starts at
+/// once with the saved settings, without the window, and the launcher ends when the game does; play
+/// time is counted as from PLAY. The game is started as PLAY starts it (Place::start), so it gets
+/// the same data folder, dhd.ini and saves. The window opens instead when the game can't start from
+/// here: no game beside the launcher, no disc image chosen yet or one the game would refuse, or the
+/// game ended asking for an update (the online menu's Update Now: the window offers it).
+/// Updates: per auto_update, a check runs on a thread while the game plays, so the start never
+/// waits for the network; with "on" a newer release is installed after the game ends (the next
+/// start is the new version), with "ask" the next time the window opens offers it, with "off" no
+/// check. Returns the place back when the window should open.
+fn play_at_once(place: game::Place) -> Option<game::Place> {
+    if !place.exe().is_file() {
+        return Some(place);
+    }
+    // the disc the game will use: DHD_ISO before dhd.ini's iso, as the game takes it
+    let iso = Some(effective(&place, "iso")).filter(|s| !s.is_empty());
+    if iso.is_none_or(|p| disc::problem(std::path::Path::new(&p)).is_some()) {
+        return Some(place);
+    }
+    #[cfg(windows)]
+    let nr_run = {
+        let (_, run) = dlss::prepare(&place, |_, _, _| {});
+        reflex::prepare(&place);
+        run
+    };
+    #[cfg(windows)]
+    let child = dlss::Run::start(nr_run.as_ref(), &place);
+    #[cfg(not(windows))]
+    let child = place.start();
+    let Ok(mut child) = child else { return Some(place) };
+    // started by RecompLauncher: no check and no install, whatever auto_update says
+    let auto = if game::updated_by_recomplauncher() { "off".to_string() } else { effective(&place, "auto_update") };
+    let check = (auto != "off").then(|| {
+        let place = place.clone();
+        std::thread::spawn(move || check_for_update(&place))
+    });
+    let mut since = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) => {}
+            Err(_) => break None,
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        if since.elapsed() >= Duration::from_secs(60) {
+            add_played(&place, &mut since);
+        }
+    };
+    add_played(&place, &mut since);
+    if status.and_then(game::exit_code) == Some(game::UPDATE_EXIT_CODE) {
+        return Some(place);
+    }
+    // with "on", a newer release found while the game ran installs now; a check that hasn't
+    // answered within 15 s is left (the next start checks again): a stalled network must not keep
+    // a windowless launcher running after the game, which Steam would show as still playing
+    let wait_until = Instant::now() + Duration::from_secs(15);
+    let check = check.filter(|c| {
+        while !c.is_finished() && Instant::now() < wait_until {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        c.is_finished()
+    });
+    if auto == "on" {
+        if let Some(Ok(Ok(Some(release)))) = check.map(|c| c.join()) {
+            if update::newer(&release.version, VERSION) {
+                if let Err(e) = update::install(&release, &place, |_, _| {}) {
+                    log::line(&place.data, &format!("update to {} failed: {}", release.version, e.detail));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// SIGTERM and SIGINT (`kill`, a logout, Ctrl+C in a terminal) end the launcher as closing its
@@ -454,6 +636,25 @@ fn main() {
     let place = game::Place::find();
     update::clean_up(&place);
     let _ = dhd_settings::create(&place.settings());
+    let place = if std::env::args().skip(1).any(|a| a == "--play") {
+        match play_at_once(place) {
+            Some(place) => place,
+            None => return,
+        }
+    } else {
+        place
+    };
+    let context = tauri::generate_context!();
+    #[cfg(target_os = "macos")]
+    let context = {
+        let mut context = context;
+        let window = context.config_mut().app.windows.iter_mut().find(|w| w.label == "main")
+            .expect("the launcher window config");
+        window.decorations = true;
+        window.title_bar_style = tauri::TitleBarStyle::Overlay;
+        window.hidden_title = true;
+        context
+    };
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -474,6 +675,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             snapshot,
             settings_schema,
+            controls_schema,
+            controls_state,
+            controls_edit,
             rider_name,
             save_setting,
             check_update,
@@ -486,6 +690,6 @@ fn main() {
             open_folder,
             open_link
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("the launcher window");
 }

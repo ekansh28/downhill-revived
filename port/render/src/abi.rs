@@ -16,7 +16,7 @@ use core::marker::{PhantomData, PhantomPinned};
 use core::mem::{align_of, offset_of, size_of};
 
 /// `DHDR_ABI_VERSION`: `DhdrDeviceDesc.abi` must carry it.
-pub const DHDR_ABI_VERSION: u32 = 1;
+pub const DHDR_ABI_VERSION: u32 = 5;
 
 // ---------------- device ----------------
 
@@ -26,6 +26,8 @@ pub const DHDR_DEV_DEBUG: u32 = 4;
 pub const DHDR_DEV_VALIDATION: u32 = 8;
 pub const DHDR_DEV_FALLBACK: u32 = 16;
 pub const DHDR_DEV_NO_DUAL_SOURCE: u32 = 32;
+/// DHD_WGPU_DUAL_SOURCE=1: dual-source blending even on an Intel GPU (`device::dual_source`).
+pub const DHDR_DEV_DUAL_SOURCE: u32 = 64;
 
 pub const DHDR_LOG_ERROR: u32 = 1;
 pub const DHDR_LOG_WARN: u32 = 2;
@@ -33,6 +35,8 @@ pub const DHDR_LOG_INFO: u32 = 3;
 
 pub const DHDR_FEAT_DUAL_SOURCE: u32 = 1;
 pub const DHDR_FEAT_RENDER_PIPELINES: u32 = 2;
+/// The device runs on Vulkan (on Windows: asked for and started, finding 284).
+pub const DHDR_FEAT_VULKAN: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -50,6 +54,9 @@ pub struct DhdrDeviceDesc {
     pub log_level: u32,
     /// UTF-8 path of dxcompiler.dll, NUL-terminated, or null (FXC).
     pub dxc_path: *const c_char,
+    /// The game's window, or null: on Windows a Vulkan device must present there, else the game
+    /// runs on Direct3D 12 (`device::init`, finding 284).
+    pub window: *const DhdrWindow,
 }
 
 // ---------------- exact ----------------
@@ -163,6 +170,11 @@ pub struct DhdrNativeConstants {
     pub tex_size: [u32; 2],
     pub wrap: [u32; 4],
     pub region: [u32; 4],
+    /// A mesh draw's (flag 4096, findings 164, 249), for native.wgsl's `native_mesh_vertex`: the
+    /// draw offset, the largest Z and the Z scale; the loop's guard band; its fog (A, B, max).
+    pub mesh_offset: [f32; 4],
+    pub mesh_clip: [f32; 4],
+    pub mesh_fog: [f32; 4],
 }
 
 /// A texture conversion's uniform block (NativeConvertConstants; native_convert).
@@ -267,6 +279,10 @@ pub struct DhdrSurfaceInfo {
     pub extent: [u32; 2],
 }
 
+/// `DhdrPicture::display_surface` when the display is off (PMODE has no read circuit on, as after
+/// a GS reset): the picture is black, as the PS2 shows it (finding 160). -1: none, the last stays.
+pub const DISPLAY_OFF: i32 = -2;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct DhdrPicture {
@@ -314,7 +330,9 @@ pub struct DhdrPresentRect {
     pub window_w: u32,
     pub window_h: u32,
     pub resize: u32,
-    pub pad: u32,
+    /// Nonzero: fill the window around `cut` with the picture blurred and darkened (widescreen's
+    /// 4:3 pictures, finding 140).
+    pub fill: u32,
 }
 
 // ---------------- function signatures ----------------
@@ -352,6 +370,10 @@ pub type dhdr_surface_destroy_fn = unsafe extern "C" fn(s: *mut DhdrSurface);
 pub type dhdr_surface_usage_fn = unsafe extern "C" fn(s: *const DhdrSurface) -> u32;
 pub type dhdr_present_exact_fn = unsafe extern "C" fn(s: *mut DhdrSurface, x: *mut DhdrExact, pixels: *const u32,
                                                       w: u32, h: u32, window_w: u32, window_h: u32) -> i32;
+pub type dhdr_surface_counter_fn =
+    unsafe extern "C" fn(s: *mut DhdrSurface, enabled: i32, server_ms: i32, race_ms: i32, riders_ms: i32, seconds: f64);
+pub type dhdr_surface_touch_fn =
+    unsafe extern "C" fn(s: *mut DhdrSurface, items: *const f32, count: u32, width_mm: f32, height_mm: f32);
 pub type dhdr_surface_present_fn = unsafe extern "C" fn(s: *mut DhdrSurface);
 
 pub type dhdr_native_create_fn = unsafe extern "C" fn(flags: u32) -> *mut DhdrNative;
@@ -407,8 +429,8 @@ macro_rules! layout {
 
 const _: () = assert!(P == 4 || P == 8, "pointers are 4 or 8 bytes");
 
-layout!(DhdrDeviceDesc, size with_ptrs(24, 1), align P, {
-    size @ 0, abi @ 4, flags @ 8, vendor_id @ 12, device_id @ 16, log_level @ 20, dxc_path @ 24,
+layout!(DhdrDeviceDesc, size with_ptrs(24, 2), align P, {
+    size @ 0, abi @ 4, flags @ 8, vendor_id @ 12, device_id @ 16, log_level @ 20, dxc_path @ 24, window @ 24 + P,
 });
 layout!(DhdrExactStats, size 48, align 8, {
     submits @ 0, reads @ 8, read_ticks @ 16, dispatches @ 24, bytes_written @ 32, copies @ 40,
@@ -417,18 +439,19 @@ layout!(DhdrWindow, size 24, align 8, { kind @ 0, reserved @ 4, a @ 8, b @ 16 })
 layout!(DhdrVertex, size 32, align 4, {
     x @ 0, y @ 4, z @ 8, s @ 12, t @ 16, q @ 20, fog @ 24, rgba @ 28,
 });
-layout!(DhdrNativeConstants, size 96, align 4, {
+layout!(DhdrNativeConstants, size 144, align 4, {
     target @ 0, flags @ 8, atst @ 12, aref @ 16, alpha_scale @ 20, texa_alpha @ 24, scale @ 28,
-    fog @ 32, tex_offset @ 48, tex_size @ 56, wrap @ 64, region @ 80,
+    fog @ 32, tex_offset @ 48, tex_size @ 56, wrap @ 64, region @ 80, mesh_offset @ 96,
+    mesh_clip @ 112, mesh_fog @ 128,
 });
 layout!(DhdrConvertConstants, size 1632, align 4, {
     tex @ 0, size @ 16, slot @ 32, pages @ 96, palette @ 608,
 });
-layout!(DhdrCommand, size with_ptrs(168, 3), align P, {
+layout!(DhdrCommand, size with_ptrs(216, 3), align P, {
     kind @ 0, depth_key @ 1, color_mask @ 2, pad @ 3, target @ 4, depth @ 6, texture_surface @ 8,
-    convert @ 10, blend_key @ 12, blend_fix @ 16, scissor @ 20, constants @ 36, first @ 132,
-    count @ 136, source @ 140, pad2 @ 142, x @ 144, y @ 148, w @ 152, h @ 156, sx @ 160, sy @ 164,
-    texture @ 168, replacement @ 168 + P, pixels @ 168 + 2 * P,
+    convert @ 10, blend_key @ 12, blend_fix @ 16, scissor @ 20, constants @ 36, first @ 180,
+    count @ 184, source @ 188, pad2 @ 190, x @ 192, y @ 196, w @ 200, h @ 204, sx @ 208, sy @ 212,
+    texture @ 216, replacement @ 216 + P, pixels @ 216 + 2 * P,
 });
 layout!(DhdrConvert, size with_ptrs(1640, 1), align P, { surface @ 0, constants @ 8, base @ 1640 });
 layout!(DhdrSurfaceInfo, size 40, align 4, {
@@ -444,5 +467,5 @@ layout!(DhdrPictureResult, size 80, align 8, {
     self_copy_px @ 32, copies @ 40, copy_px @ 48, imports @ 56, import_px @ 64, two_pass_draws @ 72,
 });
 layout!(DhdrPresentRect, size 48, align 4, {
-    rect @ 0, cut @ 16, window_w @ 32, window_h @ 36, resize @ 40, pad @ 44,
+    rect @ 0, cut @ 16, window_w @ 32, window_h @ 36, resize @ 40, fill @ 44,
 });

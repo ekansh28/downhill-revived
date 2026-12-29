@@ -34,20 +34,22 @@
 typedef Web NativeExact;
 
 #define NATIVE_GPU_SIDE \
-    int present_pending;               /* a picture was drawn; web_present shows it */ \
-    float present_aspect;              /* the shape to show it in (a movie's 4:3) */
+    int present_pending;               /* a picture was drawn; web_present shows it */
 
 /* The browser has one view. */
 volatile int gs_native_view;
 
 /* Pacing is worker.js's: every field is drawn at its vsync and shown at once. */
-void pacing_handed(double *due, double *began) { *due = 0; *began = 0; }
-void pacing_present(double due, double began) { (void)due; (void)began; }
+void pacing_handed(double *due, double *began, double *handed) { *due = *began = *handed = 0; }
+void pacing_present(double due, double began, double handed) { (void)due; (void)began; (void)handed; }
+void pacing_waited(double from, double to) { (void)from; (void)to; }
+void input_latency_presented(void) {}
 
 /* No texture packs in the browser. */
 typedef struct TexPackEntry TexPackEntry;
 TexPackEntry *texpack_find(const Gs *g, unsigned ctxt) { (void)g; (void)ctxt; return NULL; }
 void *texpack_view(TexPackEntry *e, uint64_t field) { (void)e; (void)field; return NULL; }
+uint8_t *texpack_image(TexPackEntry *e, unsigned *w, unsigned *h) { (void)e; *w = *h = 0; return NULL; }
 void texpack_field(uint64_t field) { (void)field; }
 void texpack_report(void) {}
 
@@ -59,6 +61,9 @@ double host_widescreen_aspect(void)
     return v && sscanf(v, "%u:%u", &a, &b) == 2 && a && b ? (double)a / b : 0;
 }
 int host_widescreen_flat_limit(void) { return widescreen_flat_limit(); }
+/* The browser's core keeps its 2D mapped (its host_frame_video is a stub): cards as before. */
+int host_widescreen_card_drawn(void) { return 0; }
+#define NATIVE_NO_CARD_MODE 1
 
 #define NATIVE_WINDOW "canvas"
 #define gs_gpu_native web_native
@@ -99,11 +104,9 @@ static unsigned native_window_height(Native *n)
    one picture shows the CPU's copy. */
 static void native_rescale(Native *n)
 {
-    const char *scale = getenv("DHD_SCALE");
-    unsigned setting = 2;
-    if (scale && (!native_stricmp(scale, "window") || !native_stricmp(scale, "match"))) setting = 0;
-    else if (scale && atoi(scale) >= 1) setting = (unsigned)atoi(scale);
-    if (setting > n->scale_limit) setting = n->scale_limit;   /* native_scale_hold's */
+    unsigned setting = native_scale_setting(getenv("DHD_SCALE"), 0);   /* native_create's */
+    n->scale_asked = setting;                                     /* for native_scale_report */
+    if (native_scale_quarters(setting) > n->scale_limit * 4u) setting = n->scale_limit;   /* native_scale_hold's */
     if (setting == n->scale_setting) return;
     unsigned count = (unsigned)n->surface_count;
     uint8_t dropped[NATIVE_SURFACES] = {0};
@@ -124,7 +127,8 @@ static void native_rescale(Native *n)
     }
     n->scale_setting = setting;
     n->scale = 0;   /* native_picture: the setting, or the canvas's match */
-    if (setting) fprintf(stderr, "gs native: resolution scale now %u (DHD_SCALE)\n", setting);
+    char text[16];
+    if (setting) fprintf(stderr, "gs native: resolution scale now %s (DHD_SCALE)\n", native_scale_text(setting, text));
     else fprintf(stderr, "gs native: resolution scale now matching the canvas (DHD_SCALE)\n");
 }
 
@@ -133,7 +137,6 @@ static void native_present(Native *n)
 {
     if (n->present_failed) return;
     n->present_pending = 1;
-    n->present_aspect = n->aspect;
 }
 
 /* The picture native_present marked onto the canvas surface, configured to w x h: as
@@ -145,12 +148,9 @@ static int native_show(Native *n, DhdrSurface *surface, unsigned w, unsigned h)
     n->present_pending = 0;
     int resize = w != canvas_width || h != canvas_height;
     canvas_width = w; canvas_height = h;
-    float aspect = n->aspect;
-    n->aspect = n->present_aspect;
     int drawn = native_present_draw(n, surface, w, h, resize);
-    n->aspect = aspect;
     if (drawn <= 0) return 0;
-    dhdr_surface_present(surface);
+    counter_present(surface);
     native_note_presented(n);
     return 1;
 }
@@ -158,6 +158,9 @@ static int native_show(Native *n, DhdrSurface *surface, unsigned w, unsigned h)
 /* The display read (native_read_display) suspends here between begin and finish, so only from the
    core's calls (a promising root). */
 static int native_read_wait(void) { return web_gpu_await(); }
+
+/* A present failed: the browser's lost device has its own handling (port/render/src/web). */
+static void native_device_lost(void) {}
 
 /* A read of GS memory (gs_read_image's pages). The browser's reads are never deferred
    (port/hle/graphics.c defers only behind a memory fault guard, which wasm has not), so the Z
@@ -185,6 +188,7 @@ static int native_init(Gs *g, Web *exact)
 {
     double start;
     Native *n = native_create_rust(exact, 0, &start);   /* memory unknown; the sharp font's replacements (no texture packs) */
+    if (n) n->texture_budget = native_texture_budget(0);   /* memory unknown: 256 MiB */
     if (!n) return 0;
     fprintf(stderr, "gs native: WebGPU shaders and pipelines built in %.2f s\n", host_wall_seconds() - start);
     native_install(g, exact, n, "WebGPU (browser)");

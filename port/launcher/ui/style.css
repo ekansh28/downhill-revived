@@ -22,7 +22,9 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 /* The focus ring shows only after a key or pad press (html.kbd), not for the focus PLAY gets at
    start or after a click. It follows each control's own corners. */
 :focus-visible { outline: none; }
-.kbd :focus-visible, .pad :focus { outline: 2px solid var(--gold); outline-offset: 3px; }
+/* two rules: an old WebView without :focus-visible (Chromium < 86) drops only the first one */
+.kbd :focus-visible { outline: 2px solid var(--gold); outline-offset: 3px; }
+.pad :focus { outline: 2px solid var(--gold); outline-offset: 3px; }
 [hidden] { display: none !important; }
 svg.i { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
 ::-webkit-scrollbar { width: 10px; }
@@ -64,7 +66,7 @@ svg.i { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-widt
 
 /* main */
 .main { flex: 1; position: relative; overflow: hidden; min-width: 0; }
-.page { position: absolute; inset: 0; animation: in .22s var(--ease); }
+.page { position: absolute; top: 0; right: 0; bottom: 0; left: 0; animation: in .22s var(--ease); }
 @keyframes in { from { opacity: 0; transform: translateY(6px); } }
 .home { height: 100%; padding: 30px 40px 24px; display: flex; flex-direction: column; }
 .home h1 { font-size: 28px; font-weight: 800; letter-spacing: -.01em; line-height: 1.1; }
@@ -84,7 +86,7 @@ svg.i { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-widt
 .steps .now i { background: var(--ember); color: var(--ink-on-ember); }
 .steps small { display: block; font-size: 12.5px; font-weight: 500; color: var(--dim); margin-top: 1px; }
 .steps small.bad { color: var(--bad); }
-.facts { margin-top: auto; padding-top: 16px; display: flex; gap: 24px; font-size: 13px; color: var(--lilac); }
+.facts { margin-top: auto; padding-top: 16px; display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 13px; color: var(--lilac); }  /* a long translation wraps to a second row instead of cutting its neighbours */
 .fact { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .fact > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 button.fact { border-radius: 6px; max-width: 320px; transition: color .15s; }
@@ -131,10 +133,16 @@ button.fact:hover { color: var(--snow); }
 .seg button:hover { color: var(--snow); background: rgba(255, 255, 255, .05); }
 .seg button.on { background: var(--ember); color: var(--ink-on-ember); }
 .select { position: relative; }
-.select select { appearance: none; font: 600 13.5px Archivo, sans-serif; color: var(--snow); background: var(--rail); border: 0; border-radius: var(--r); padding: 8px 34px 8px 12px; min-width: 130px; cursor: pointer; }
+.select select { -webkit-appearance: none; appearance: none; font: 600 13.5px Archivo, sans-serif; color: var(--snow); background: var(--rail); border: 0; border-radius: var(--r); padding: 8px 34px 8px 12px; min-width: 130px; cursor: pointer; }
 .select select:hover { background: #1a1433; }
 .select option { background: var(--rail); }
-.select svg.i { position: absolute; right: 10px; top: 50%; translate: 0 -50%; width: 14px; height: 14px; color: var(--dim); pointer-events: none; }
+.select svg.i { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); width: 14px; height: 14px; color: var(--dim); pointer-events: none; }
+/* a stepped setting (the picture settings): - value + */
+.step { display: flex; align-items: center; gap: 6px; flex: none; }
+.step .btn { width: 34px; height: 34px; padding: 0; justify-content: center; font-size: 18px; background: var(--rail); }
+.step .btn:hover { background: #1a1433; }
+.step .btn[aria-disabled="true"] { opacity: .4; cursor: default; }
+.step-v { min-width: 52px; text-align: center; font: 600 13.5px Archivo, sans-serif; color: var(--snow); }
 .sw { width: 40px; height: 23px; border-radius: 12px; background: var(--raise-hi); position: relative; flex: none; transition: background .2s; }
 .sw::after { content: ""; position: absolute; left: 3px; top: 3px; width: 17px; height: 17px; border-radius: 50%; background: var(--lilac); box-shadow: 0 1px 2px rgba(0, 0, 0, .3); transition: transform .2s var(--ease), background .2s; }
 .sw[aria-checked="true"] { background: var(--ember); }
@@ -143,6 +151,55 @@ button.fact:hover { color: var(--snow); }
 .text-in:focus { border-color: var(--ember); }
 .text-in::placeholder { color: var(--dim); }
 .text-in.upper { text-transform: uppercase; width: 180px; }
+/* the Controls tab's live stick picture (stick.js) */
+.sticks-row { align-items: flex-start; padding: 12px 0; }
+.sticks-row .l small { margin-top: 0; max-width: 34ch; }
+canvas.sticks { flex: none; }
+/* Live controller and the selected action. Pad coordinates in controls.js use a 320 x 180 view. */
+.bind-devices .seg { width: 100%; flex-wrap: wrap; }
+.bind-devices .seg button { flex: 1 0 auto; padding: 6px 8px; }
+.row.pad-view { padding: 12px 0; gap: 22px; flex-wrap: wrap; }
+.pad-view .l { flex: 1 1 248px; }
+.pad-shell { position: relative; width: 320px; max-width: 100%; }
+.pad-shell svg { display: block; width: 100%; fill: var(--raise-hi); stroke: #594976; stroke-width: 1.5; }
+.pad-spot {
+  position: absolute; transform: translate(-50%, -50%); display: grid; place-items: center;
+  width: 26px; height: 26px; border-radius: 50%; font-size: 18px; line-height: 1; color: var(--snow);
+  background: linear-gradient(to top, var(--ember) var(--pressure, 0%), var(--rail) var(--pressure, 0%));
+  box-shadow: 0 1px 2px #0d091e;
+}
+.pad-spot.shoulder { width: 58px; height: 21px; font-size: 12px; border-radius: 7px; }
+.pad-spot.menu { width: 50px; height: 21px; border-radius: 10px; font-size: 10px; }
+.pad-spot.arrow { width: 24px; height: 24px; font-size: 15px; border-radius: 5px; }
+.pad-spot.thumb { width: 44px; height: 44px; font-size: 11px; }
+.pad-spot.thumb span { width: 28px; line-height: 28px; border-radius: 50%; background: var(--raise-hi); color: var(--snow); }
+.pad-spot[aria-pressed=true] { box-shadow: 0 0 0 2px var(--ember); }
+.pad-spot:hover { box-shadow: 0 0 0 2px var(--gold); }
+.pad-spot.down { box-shadow: 0 0 0 1px var(--ember), 0 0 9px #f07c3a80; }
+.pad-spot.down span { color: var(--ink-on-ember); background: var(--ember); border-radius: 3px; }
+.pad-spot.thumb.down span { border-radius: 50%; }
+.pad-view strong { font-size: 17px; }
+.pad-slots, .pad-trial { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+.pad-slots .btn.slot { flex: 1; min-width: 0; padding: 4px; white-space: normal; line-height: 1.15; }
+.pad-trial .btn { background: var(--raise-hi); height: 32px; font-size: 12px; padding: 0 10px; }
+.pad-trial .btn.testing { color: var(--ember-hi); }
+.pad-connected { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pad-hint { height: 2.8em; overflow-y: auto; }
+@media (max-width: 660px) {
+  .row.pad-view { justify-content: center; gap: 8px; }
+  .row.bind { flex-wrap: wrap; }
+  .row.bind .l { flex-basis: 100%; }
+  .row.bind .btn.slot { flex: 1; min-width: 0; }
+}
+/* the Controls tab's bindings (controls.js): a main and an alternate per button */
+.row.bind { min-height: 46px; gap: 10px; }
+.row.bind .l { margin-right: 10px; }
+.btn.slot { height: 34px; min-width: 128px; padding: 0 12px; font-size: 13px; background: var(--rail); }
+.btn.slot:hover { background: #1a1433; }
+.btn.slot.empty { color: var(--dim); }
+.btn.slot.waiting { background: var(--ember); color: var(--ink-on-ember); }
+.row.bind-note { min-height: 38px; font-size: 13px; font-weight: 600; color: var(--ok); }
+.row.bind-note.bad { color: var(--bad); }
 
 .notes .md { margin-top: 14px; max-width: 72ch; font-size: 14px; line-height: 1.6; color: var(--lilac); user-select: text; }
 .md h2, .md h3 { color: var(--snow); font-size: 16px; font-weight: 800; margin: 20px 0 6px; }
@@ -182,12 +239,85 @@ button.fact:hover { color: var(--snow); }
 .pad .pads { display: flex; }
 .pads span { display: flex; align-items: center; gap: 6px; }
 .pads .tabs-hint { display: none; }
-body:has(#page-settings:not([hidden])) .pads .tabs-hint { display: flex; }
+body[data-page="settings"] .pads .tabs-hint { display: flex; }
 .pads i { display: inline-grid; place-items: center; height: 20px; min-width: 20px; padding: 0 5px; border-radius: 5px; font-size: 11px; font-weight: 800; font-style: normal; background: var(--raise-hi); color: var(--snow); }
 .pads i.pa { border-radius: 10px; background: #2f9e5b; color: #fff; }
 .pads i.pb { border-radius: 10px; background: #c8423f; color: #fff; }
 .pads i.sony { background: var(--raise-hi); }
 .pads i.pa.sony { color: #8fb4ff; }
 .pads i.pb.sony { color: #ff8a8a; }
+
+/* the crash note (a phone's), the Help page and the import's second line */
+#crash-note { margin-top: 18px; }
+#crash-note .note > div > b { display: block; color: var(--snow); font-weight: 700; margin-bottom: 2px; }
+.note-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.btns { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.btns .btn.discord svg.i.fill { fill: currentColor; stroke: none; width: 19px; height: 19px; }
+pre.licences { margin-top: 14px; max-height: 60vh; overflow: auto; font: 500 12px/1.5 ui-monospace, monospace; color: var(--lilac);
+  background: var(--rail); border-radius: var(--r); padding: 12px; white-space: pre-wrap; user-select: text; }
+.sub-line { display: block; font-size: 12.5px; color: var(--dim); margin-top: 3px; }
+
+/* Phones and tablets (finding 225): the same page, sized for a thumb (html.touch, from the
+   touch-settings capability) and laid out for a narrow screen (portrait) or a short one (a phone in
+   landscape). The desktop window (960x600, no touch) never matches any of this. */
+.touch body { padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); background: var(--rail); }
+.touch .body { background: var(--ground); }
+.touch .btn { height: 44px; }
+.touch .seg button { padding: 9px 13px; font-size: 13.5px; }
+.touch .select select { padding: 11px 34px 11px 12px; font-size: 14px; }
+.touch .sw { width: 48px; height: 28px; border-radius: 14px; }
+.touch .sw::after { width: 22px; height: 22px; }
+.touch .sw[aria-checked="true"]::after { transform: translateX(20px); }
+.touch .row { min-height: 60px; padding: 8px 0; }
+.touch .text-in { padding: 11px 12px; font-size: 15px; }
+.touch .home, .touch .set { overflow-y: auto; -webkit-overflow-scrolling: touch; }
+.touch .row { flex-wrap: wrap; row-gap: 10px; }
+.touch .row .l { flex: 1 1 200px; }
+.touch .seg { flex-wrap: wrap; }
+
+@media (max-width: 640px) {
+  .body { flex-direction: column; }
+  .rail { width: auto; flex-direction: row; align-items: center; gap: 8px; padding: 8px 12px; }
+  .word { font-size: 16px; padding: 4px 4px; }
+  .nav { display: flex; margin-left: auto; gap: 4px; }
+  .nav button { width: auto; height: 40px; padding: 0 11px; margin: 0; gap: 8px; }
+  .nav button:not(.on) span { display: none; }
+  .rider { display: none; }
+  .home { padding: 20px 16px 16px; }
+  .home h1 { font-size: 24px; }
+  .set { padding: 18px 16px; }
+  .set h1 { font-size: 23px; }
+  .tabs { overflow-x: auto; scrollbar-width: none; }
+  .tabs button { padding: 10px 11px; white-space: nowrap; }
+  .tabs button.on::after { left: 11px; right: 11px; }
+  .facts { flex-wrap: wrap; gap: 8px 18px; }
+  .text-in { width: 100%; }
+  .foot { height: auto; flex-wrap: wrap; padding: 10px 16px; gap: 8px 10px; }
+  .st { flex: 1 1 100%; }
+  .btn.primary { flex: 1; height: 52px; font-size: 17px; }
+  .bar { width: 100%; }
+}
+
+@media (max-height: 500px) and (min-width: 641px) {
+  .rail { width: 176px; padding: 4px 10px 10px; }
+  .word { font-size: 18px; padding: 8px 8px 14px; }
+  .nav button { height: 40px; }
+  .rider { padding: 7px; }
+  .home { padding: 14px 24px 10px; }
+  .home h1 { font-size: 22px; }
+  .meta { margin: 4px 0 10px; }
+  .home .lead { margin: 6px 0 10px; }
+  .set { padding: 12px 22px; }
+  .set h1 { font-size: 21px; }
+  .set .sub { margin: 3px 0 10px; }
+  .foot { height: 62px; padding: 0 14px 0 18px; }
+  .btn.primary { height: 46px; min-width: 150px; }
+}
+
+/* boot.js's message when the page's script can't start (finding 273) */
+.boot-fail { position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 10; padding: 32px 24px; overflow-y: auto; background: var(--ground); }
+.boot-fail h1 { font-size: 24px; font-weight: 800; margin-bottom: 12px; }
+.boot-fail p { max-width: 560px; font-size: 15px; line-height: 1.5; color: var(--lilac); margin-bottom: 20px; user-select: text; }
+.touch .boot-fail { padding: calc(env(safe-area-inset-top) + 32px) 24px 24px; }
 
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }

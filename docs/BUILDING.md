@@ -91,8 +91,9 @@ into `build/host64-exe/`.
 (`port/hle/game_data.c`); the executable keeps only the words the port changes in them
 (pointers and code addresses, `port/tools/data.py`).
 
-To run a build, copy `dhd.exe` (with `dxcompiler.dll`) to a folder of its own and start it. It
-asks for your `.iso` the first time. `DHD_ISO=<path to iso>` in the environment skips the question.
+To run a build, copy `dhd.exe` (with `dxcompiler.dll`) to a folder of its own and start it with
+the disc image named: `iso = <path>` in its `dhd.ini` or `DHD_ISO=<path>` in the environment. The
+game has no disc dialog of its own; for players the launcher picks the disc (finding 093).
 
 ### Tools outside the checkout
 
@@ -112,9 +113,72 @@ their own variable or option says:
 
 The Rust toolchain comes from `rustup` (`port/render/rust-toolchain.toml` pins it); cargo's
 output goes under `DHD_DEVCACHES/dhd-cargo`, compiled objects are cached in
-`DHD_DEVCACHES/dhd-objcache` (`DHD_OBJCACHE_DIR`). LLVM is found on PATH or in scoop's default
+`DHD_DEVCACHES/dhd-objcache` (`DHD_OBJCACHE_DIR`; `DHD_OBJCACHE=0` turns it off), the browser
+build's linked wasm modules there too (each module's one compile-and-link clang call, keyed by the
+command, its preprocessed sources and the wasi-sdk's files: the VU worker's module alone takes 20 to 60
+minutes to compile), and finished core modules in
+`DHD_DEVCACHES/dhd-modulecache`: `build_wasm.py` hashes everything the module is built from (the
+checkout's files except docs, the online server and the launcher, renderer, browser, Android and
+release folders; `asm/` and `assets/`; the tools' versions) and, when a module of that hash was
+built before in any checkout, copies it back in seconds instead of building it again
+(`DHD_MODULE_CACHE=0` turns this off; the intermediate files in `build/wasm` are then not
+refreshed). Several checkouts building at once can take turns: with `DHD_BUILD_SLOTS=N`, at most N
+`build_wasm.py` or `build_host64.py` runs build at the same time on the machine, the others wait
+(`build_slots.py`). LLVM is found on PATH or in scoop's default
 place (`~/scoop/apps/llvm/current/bin`). `build_host64.py` names the Visual Studio and Windows SDK
 folders it uses (MSVC 14.51, SDK 10.0.26100.0) at its top.
+
+### Build times
+
+Measured per platform and step in finding 151. What keeps a rebuild short:
+
+- `build_host64.py` prints each step's time as it ends (`step SDL3`, `Rust library`, `wasm2c`,
+  `prepare C`, `chunks`, `C`, `link`) and a `steps:` line at the end; the object cache prints its
+  hits and misses.
+- The module's C from wasm2c, prepared and cut into chunks, is made again only when the module, the
+  tools that make it, WABT or the target changed (`build/<target>/prepared.json`): a rebuild after a
+  host, Rust or renderer change skips it (`module C as before`).
+- A split module (`--num-outputs` above 1: Android's default 8, and the C the Mac and Linux builds
+  take) is cut into content-defined chunks (`prepare_wasm2c.stable_units`): a chunk ends after a
+  function whose name hashes to a cut, is named after its first function and declares only what it
+  uses, so a changed function changes one chunk and the object cache has the rest. A change that
+  moves data addresses (new data in the module) still changes every function that uses them.
+  `python port/tools/test_wasm2c_chunks.py` checks it. The chunks are for development only: their
+  smaller units inline less, and the game ran ~1.5 % slower on the throttled Mi 11i (finding 151).
+  A release build passes `build_host64.py --release` (one unit or wasm2c's own parts, the shipped
+  code as before); it writes `split.txt` beside the game (`one`, `wasm2c` or `chunks`; an APK
+  carries it as `assets/dhd-split.txt`), and `package_release.py` and the APK's release check
+  refuse `chunks` (`package_release.py` passes `--release` itself for Windows and Android).
+- Windows builds the module as one unit (`core.c`, about 160 MB of C, one compiler thread, the
+  longest step after any change of the core). `build.py -- --num-outputs 8` builds it in chunks
+  instead, for a development loop: the same game, but other code (functions are no longer static
+  to one unit, so fewer are inlined), so a speed measurement uses the default and a release
+  `--num-outputs 8 --release`.
+- The core cache's key remembers each input file's hash by its path, size, modification time and
+  file id (`DHD_DEVCACHES/dhd-modulecache/file-hashes.json`), so only changed files are read.
+- The browser build's wasm-opt passes keep their output in the object cache by tool, flags and input
+  (`objcache.tool_output`).
+- Android compiles with half the machine's threads by default (chunks are small; wasm2c's own parts
+  needed 2). With `--pgo-use`, the profile is part of every object's key, so a second build with the
+  same profile and core is all hits.
+- **The Android profile** (`build_apk.py --pgo-use PROFDATA`, `package_release.py --pgo-use`,
+  findings 146, 195). A function is found in a profile by its name, a static one by its unit's file
+  name and its name: `build_host64.py` passes `-static-func-full-module-prefix=false` when it
+  records and when it uses a profile, so one recorded in any checkout serves a build made in any
+  other (before finding 195 the key held the recording build's path, and no other build found its
+  static functions: the VU1 kernels, the GS recording, the graphics queue, the module's helpers).
+  `build_host64.py` refuses a profile with paths in its keys. clang applies a function's counts
+  only while the function is unchanged (its control-flow hash): a changed function builds as
+  without a profile, silently, and the rest keep theirs. So record a new one when the hot code
+  (EE, VU, GS) changed, and at least once per release:
+
+      python port/android/build_apk.py --release --pgo-generate   # refused as a release, as it must be:
+      adb install -r build/android/project/app/build/outputs/apk/release/app-release.apk
+      # run races (finding 195: finding 156's route twice, Native VU off and on); at its exit the
+      # game writes files/dhd-<pid>.profraw in the app's folder (read it by root, or build debuggable
+      # and use run-as)
+      llvm-profdata merge -o dhd.profdata dhd-*.profraw            # the NDK's llvm-profdata
+      python port/tools/package_release.py --platform android --pgo-use dhd.profdata
 
 ### Android (arm64 APK)
 
@@ -124,10 +188,87 @@ It needs the Android SDK (`ANDROID_HOME`, platform android-35), an NDK (r29 test
 (`JAVA_HOME`), the Rust target `aarch64-linux-android`, and `GRADLE_USER_HOME` and
 `ANDROID_USER_HOME` set (Gradle and the debug key). No Android Studio. Details and status: finding 091.
 
+The release APK (finding 143): `python port/android/build_apk.py --release --wasm build/wasm/dhd_core.wasm`
+builds the release build type (not debuggable, no R8), signed with the release key, which only
+the environment names:
+
+| Variable | What |
+|---|---|
+| `DHD_ANDROID_KEYSTORE` | the keystore file (outside the checkout) |
+| `DHD_ANDROID_KEYSTORE_PASS` | its password |
+| `DHD_ANDROID_KEY_ALIAS` | the key's alias |
+| `DHD_ANDROID_KEY_PASS` | the key's password |
+
+The key is kept by the maintainer, outside the repository; never commit a key or a password. Every
+release must be signed with the same key: Android installs an update only over an APK of the same
+signer, so a phone with a debug-signed build has to uninstall it first (which deletes the app's
+files: the disc copy, dhd.ini and the saves). The APK is checked (`apksigner verify`, `aapt dump
+badging`: not debuggable, the version, arm64-v8a only) and written as
+`build/android/DownhillRevived-<version>-android-experimental.apk`. versionCode is
+MAJOR * 10000 + MINOR * 100 + PATCH (0.7.7: 707), so it grows with every release.
+
+### iOS (iPhone and iPad, unsigned IPA)
+
+Built on a Mac (finding 224; `port/ios/AGENTS.md`). The app is `port/ios`: the host side
+(`host/ios_main.m`), the Metal layer the renderer draws into (`render/metal_bridge.m`), the app's
+entry, the shared launcher's page in a web view (`app/launcher.m` with `host/launcher_calls.c`;
+the page itself is `port/launcher/ui`, packed into the app as `launcher/`; finding 227), all linked
+with the game's static library `libdhd_ios.a` (`build_host64.py --target ios-arm64`, or
+`ios-sim-arm64` for the Simulator).
+
+What you need: a Mac with Apple silicon and Xcode (iOS 17 SDK or later; tested with Xcode 26.5),
+`xcodegen`, CMake and Ninja (Homebrew), Python 3.12, rustup with the iOS targets
+(`rustup target add --toolchain 1.97.1 aarch64-apple-ios aarch64-apple-ios-sim`), WABT's
+`include/` and `share/` and SIMDe as for the macOS build (`WABT_DIR`, `SIMDE_DIR`), `DHD_VUTEXT`,
+`DHD_CARGO_DIR` and `DHD_OBJCACHE_DIR`. The game's core comes from the Windows build as wasm2c's
+parts (`wasm2c dhd_core.wasm -n core --num-outputs=8`: `core.h`, `core-impl.h`, `core_*.c`), as
+for the macOS release; SDL3 is built for iOS by `sdl3.py` on the first run.
+
+```
+python3.12 port/ios/build_ios.py --simulator --rebuild-core --wasm core/core_*.c   # the Simulator app
+python3.12 port/ios/build_ios.py --unsigned --rebuild-core --wasm core/core_*.c    # the device app and its unsigned IPA
+python3.12 port/tools/package_release.py --platform ios --core core/core_*.c --elf PATH/SCUS_971.77
+```
+
+The Simulator app lands in `build/ios/DerivedData-Simulator/Build/Products/Release-iphonesimulator/`;
+install it with `xcrun simctl install <device> "Downhill Revived.app"` and start it with
+`xcrun simctl launch <device> app.skuza.DownhillRevived` (environment for the game:
+`SIMCTL_CHILD_DHD_...`). Its files (dhd.ini, dhd.log, saves, the disc) are in the app's data
+container (`xcrun simctl get_app_container <device> app.skuza.DownhillRevived data`, then
+`Documents/`); a disc image copied there as `SCUS-97177.iso` is the disc the launcher and the game
+use. The app opens into the launcher; for checks, `SIMCTL_CHILD_DHD_IOS_DIRECT=1` starts the game at
+once and `SIMCTL_CHILD_DHD_LAUNCHER_TEST=<file in Documents>` runs the file's lines in the page
+(`wait SECONDS`, or a JavaScript expression such as `bridge.call('snapshot')`), each result in
+`Documents/launcher-test.log` (finding 227); `SIMCTL_CHILD_DHD_IOS_CHIP_TOO_OLD=1` shows the page an
+iPhone or iPad below the A12 gets (finding 273). Set `SDL_AUDIO_DRIVER=dummy` in the simulator's
+launchd environment (`xcrun simctl spawn <device> launchctl setenv ...`) to keep the game silent.
+
+`--unsigned` writes `build/ios/DownhillRevived-<version>-unsigned.ipa` (`package_unsigned.py`:
+the bundle without any signature or provisioning profile, refused if it names a home folder, a
+device or a team; `DHD_IPA_PRIVATE` adds your own strings to that check).
+`package_release.py --platform ios` adds `LICENSE.txt` and `THIRD-PARTY-NOTICES.txt` to the app,
+checks the IPA as the APK is checked (no game data, the version, no other server or local path,
+no retail bytes but the source's own; and `port/ios/ipa_audit.py` on every member, as
+`package_unsigned.py` runs it: no signature or provisioning file, no Mach-O with a code signature or
+one that can't be read, no home folder, device, team or `DHD_IPA_PRIVATE` literal, no instruction above
+the A12, the iOS CPU floor (`port/ios/cpu_floor.py`, finding 267); a supplied
+`--ipa` too, finding 227) and writes
+`build/release/DownhillRevived-<version>-ios-experimental.ipa`, latest.json's `ios` entry and
+`SHA256SUMS`. The release page gets `port/release/IOS-NOTES.md`.
+
+Without a paid Apple developer account: the Simulator, the unsigned IPA and installs by players
+with their own Apple IDs (a sideloading tool signs it for 7 days with a free Apple ID) all work;
+what does not is a signed IPA from us, TestFlight, the App Store, and entitlements that need a
+provisioning profile (so the game's memory is reserved without the extended virtual addressing
+entitlement: wasm2c's bounds-check layout, `build_host64.py`'s `ios` targets, reserved in two
+parts at the process's start so it fits an iPhone with 3 GB, finding 258). `build_ios.py
+--team ID` (or `DHD_APPLE_TEAM`) builds a development-signed app for your own device with Xcode's
+automatic signing; keep the team out of the repository.
+
 ### macOS (Apple silicon) and Linux (x64)
 
-Each is built on its own machine with the same script, `build_host64.py --target macos-arm64` or
-`--target linux-x64`, then packaged there with `package_release.py --platform mac|linux --game
+Each is built on its own machine with the same script, `build_host64.py --release --target
+macos-arm64` or `--release --target linux-x64`, then packaged there with `package_release.py --platform mac|linux --game
 build/host64-<macos|linux>/dhd64 --elf PATH/SCUS_971.77` (it builds the launcher with
 `build_launcher.py`; the Mac zip's app is signed ad hoc).
 
@@ -137,7 +278,11 @@ build/host64-<macos|linux>/dhd64 --elf PATH/SCUS_971.77` (it builds the launcher
   naming a folder that holds WABT's `include/` and `share/`; `--simde` (or `SIMDE_DIR`) names SIMDe.
   `DHD_VUTEXT` names `vutext.bin` when the checkout has no `assets/`. An 8 GB Mac builds with 4
   jobs (the target's default). The first `cargo` run needs the network once
-  (`CARGO_NET_OFFLINE=false cargo fetch --locked` in `port/render`).
+  (`CARGO_NET_OFFLINE=false cargo fetch --locked` in `port/render`). Set `DHD_OBJCACHE_DIR` there
+  too: off Windows the object cache is off without it (a Mac rebuild with no change then compiles
+  everything again). If every link fails with `ld: tapi error ... unknown architecture` (the
+  command-line tools' newest SDK is newer than their `ld`), point the build at Xcode's SDK:
+  `export SDKROOT=$(xcrun --sdk macosx --show-sdk-path)`.
 - Linux (or WSL): clang, lld, CMake, Ninja, and the X11, Wayland and PipeWire/PulseAudio/ALSA
   development packages SDL3 finds; WABT in `/opt/wabt`. The Rust library is built by `rustgs.py` on
   the machine, or in WSL without cargo by the Windows side through WSL's interop. The launcher needs
@@ -158,11 +303,14 @@ dirs go to `DHD_CARGO_DIR`, else `~/.cache/dhd-cargo`.
 `port/tools/sdl3.py`, which `package_release.py` runs, provides SDL3 as a static library, so
 `dhd.exe` stays one file:
 
-- it downloads `SDL3-3.4.18.tar.gz` from SDL's GitHub release into `build/downloads/` and checks
-  its SHA-256 (pinned in the script; any other file is refused), so later builds need no network;
+- it downloads `SDL3-3.4.18.tar.gz` from SDL's GitHub release into `DHD_DEVCACHES/downloads/` and
+  checks its SHA-256 (pinned in the script; any other file is refused), so later builds, in any
+  checkout, need no network;
 - it builds with CMake + Ninja + clang for `x86_64-pc-windows-msvc`, the static C runtime, only the
   window, audio, joystick, gamepad, HIDAPI and event parts, into `build/port/sdl3/3.4.18-x86_64/`
-  (a few minutes, once per checkout).
+  (a few minutes), and keeps the library and its headers in `DHD_DEVCACHES/dhd-sdl3/` under the
+  recipe and the compiler: another checkout copies them instead of building SDL again (finding 151).
+  The macOS, Linux and Android builds of SDL are kept the same way.
 
 To change the version, update `VERSION` and `SHA256` in `sdl3.py` together (the hash of the
 release's `.tar.gz` as GitHub lists it). `python port/tools/sdl3.py` builds it alone.
@@ -182,11 +330,20 @@ scanned for runs of 64 bytes or more of your `iso/SCUS_971.77` (`port/tools/scan
 any run outside the short list of string literals and tables that the decompiled source itself
 holds stops the package. `--wasm PATH` packages another core; the docstring has the rest.
 
+    python port/tools/package_release.py --platform android   # with the DHD_ANDROID_* variables set
+
+builds the release APK (above) with `LICENSE.txt` and `THIRD-PARTY-NOTICES.txt` inside, checks it
+and every file in it as the zips are checked, and puts it in `build/release/` as
+`DownhillRevived-<version>-android-experimental.apk` with an `android` entry in `latest.json`.
+Every run also writes `build/release/SHA256SUMS` (each release file and `latest.json`, as
+`sha256sum` prints them); `--sums` writes it again after other machines' files are copied in.
+
 ### Tests
 
 `python port/tools/test_runtime.py` builds and runs the runtime and HLE tests, among them
 `test_keyboard` (keyboard layout and steering ramp) and `test_gamepad` (SDL starts and lists the
-controllers; none needed). These small test programs are still 32-bit Windows builds.
+controllers; none needed). Test programs run where the game runs their code: the core's C as wasm32
+guest programs through wasm2c, the host's on the 64-bit host (`port/tools/testprog.py`, finding 104).
 
 The renderer's tests run the Rust renderer in x64: `python port/tools/test_gs_wgpu.py`
 (test_gpu, test_depth, test_present) and `python port/tools/gs_golden.py compare KIND` (replay
@@ -265,8 +422,51 @@ native renderer, scale 2, borderless at the monitor's resolution, widescreen 1, 
 tools set `DHD_SETTINGS=none`) none of them apply. Tools that drive the game (`DHD_NAV`,
 `DHD_RACE_SYNC`, ...) never run the updater.
 
+Online play is not a setting: the host decides whether it is offered (`host_service_net_offered`,
+finding 143). The Windows, macOS, Linux, Android and iOS builds offer every room (finding 237);
+the browser offers P2P rooms only, and a browser page without its online part offers none (no
+ONLINE row, and `server`, `DHD_NET_*` or anything else can't start a session there).
+On Android `auto_update = off` also turns off the once-a-day update notice.
+
 ## Releases
 
 `port/include/version.h` holds the version, the only place it is written. `package_release.py`
 names the zip after it and writes `build/release/latest.json` beside it (version, the release
 asset URL, the zip's SHA-256 and size) for the updater; publish both as release assets.
+
+### Release steps
+
+Bump `port/include/version.h`, `build_wasm.py`, `package_release.py`, publish the zip and
+`latest.json` as `v<version>`, then raise `MIN_VERSION` in
+`online/server/wrangler.jsonc` and deploy (`node online/server/tools/deploy.mjs`: a watched 10%
+canary, then 100%; rooms move between races, finding 184) when older versions should stop racing
+(finding 054, section 6; finding 088, CL3). macOS and Linux (finding 093, Release): `package_release.py
+--platform mac|linux --game PATH` on that machine (the mac zip is signed there), then
+`--merge` its `latest.json` into the Windows one; publish every zip with the one `latest.json`.
+Installers (finding 125, after 0.7.5): the same runs also make each platform's installer from the
+checked files (`port/tools/installers.py`; `--no-installer` skips it): the per-user Windows setup
+(`-win-setup.exe`, Inno Setup 7 via `innosetup.py`, `port/release/installer/windows.iss`), the
+macOS DMG (on the Mac) and the Linux AppImage (`-linux-experimental.AppImage`, Tauri's bundle with
+WebKitGTK inside; its `linux-appimage` entry goes into latest.json and `--merge` carries it).
+Publish them next to the zips; installed copies keep the player's files in the system's app-data
+folder and update from the zips (the AppImage from its own entry). None is code-signed.
+Android (finding 143): `package_release.py --platform android` with the release key's
+`DHD_ANDROID_*` variables builds, checks and adds the `-android-experimental.apk` (latest.json's
+`android` entry); every run writes `SHA256SUMS`. The release page gets `port/release/ANDROID-NOTES.md`.
+iOS (finding 224): `package_release.py --platform ios --core core_*.c` on the Mac builds, checks
+and adds the unsigned `-ios-experimental.ipa` (latest.json's `ios` entry); the release page gets
+`port/release/IOS-NOTES.md`.
+Crash symbols (finding 152): `build/release/` also holds files that are kept, never published (not
+in `SHA256SUMS`): the Windows link map `-win.map` (`crash_stack.py` reads dhd.log's crash stacks
+with it) and `-android-libmain.debug.so`, the APK's `libmain.so` before stripping (copied only when
+its GNU build ID is the APK's). Keep both with the release's other files; a player's
+`libmain.so+0x...` frame (dhd.log's backtrace, or the tombstone a shared log carries) is named by
+`llvm-symbolizer --obj=DownhillRevived-<version>-android-libmain.debug.so 0xOFFSET` or
+`llvm-addr2line -fe ... 0xOFFSET` (the NDK's `toolchains/llvm/prebuilt/*/bin`). The macOS and Linux
+binaries keep their symbol tables, so their backtraces name functions already. Publish exactly
+the files `SHA256SUMS` lists, plus `SHA256SUMS`.
+Since 0.7.0 the mac and linux zips are `-mac-experimental.zip` and `-linux-experimental.zip`
+(finding 093, "0.7.0": built and checked on all three, published 2026-10-28; Linux is linked on
+Ubuntu 22.04 and runs on glibc 2.35 and later, which `package_release.py` checks).
+
+Before the version commit, run the doc-gardening checklist (`docs/RELEASE-CHECKLIST.md`).

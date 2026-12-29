@@ -541,6 +541,7 @@ impl Instance {
         let visual = unsafe { DirectComposition::IDCompositionVisual::from_raw_borrowed(&visual) }
             .expect("COM pointer should not be NULL");
         Surface {
+            presentation_factory: RwLock::new(None),
             factory: self.factory.clone(),
             factory_media: self.factory_media.clone(),
             target: SurfaceTarget::Visual(visual.to_owned()),
@@ -559,6 +560,7 @@ impl Instance {
         // Or we make all these types owned, require an ownership transition, and replace SurfaceTargetUnsafe with SurfaceTarget.
         let surface_handle = Foundation::HANDLE(surface_handle);
         Surface {
+            presentation_factory: RwLock::new(None),
             factory: self.factory.clone(),
             factory_media: self.factory_media.clone(),
             target: SurfaceTarget::SurfaceHandle(surface_handle),
@@ -576,6 +578,7 @@ impl Instance {
             unsafe { types::ISwapChainPanelNative::from_raw_borrowed(&swap_chain_panel) }
                 .expect("COM pointer should not be NULL");
         Surface {
+            presentation_factory: RwLock::new(None),
             factory: self.factory.clone(),
             factory_media: self.factory_media.clone(),
             target: SurfaceTarget::SwapChainPanel(swap_chain_panel.to_owned()),
@@ -599,6 +602,7 @@ struct SwapChain {
     waitable: Option<Foundation::HANDLE>,
     acquired_count: usize,
     present_mode: wgt::PresentMode,
+    skip_vsync_once: bool,
     format: wgt::TextureFormat,
     size: wgt::Extent3d,
 }
@@ -618,6 +622,8 @@ enum SurfaceTarget {
 }
 
 pub struct Surface {
+    // Downhill Revived: optional Streamline factory for this window's swap chain only.
+    presentation_factory: RwLock<Option<Dxgi::IDXGIFactory2>>,
     factory: DxgiFactory,
     factory_media: Option<Dxgi::IDXGIFactoryMedia>,
     target: SurfaceTarget,
@@ -630,6 +636,31 @@ unsafe impl Send for Surface {}
 unsafe impl Sync for Surface {}
 
 impl Surface {
+    /// Downhill Revived: install a proxy for this HWND before first configuration.
+    /// A failed proxy creation falls back to the original factory below.
+    ///
+    /// # Safety
+    /// The proxy must wrap this instance's factory and outlive its swap chain.
+    pub unsafe fn set_presentation_factory(&self, factory: Dxgi::IDXGIFactory2) -> bool {
+        if !matches!(self.target, SurfaceTarget::WndHandle(_)) || self.swap_chain.read().is_some() {
+            return false;
+        }
+        *self.presentation_factory.write() = Some(factory);
+        true
+    }
+
+    /// Downhill Revived: a Frame Generation driver without V-Sync support
+    /// needs Present(0, 0) for this frame. Keep the configured mode intact.
+    pub fn skip_vsync_for_next_present(&self) {
+        if let Some(sc) = self.swap_chain.write().as_mut() {
+            sc.skip_vsync_once = true;
+        }
+    }
+
+    pub fn has_presentation_factory(&self) -> bool {
+        self.presentation_factory.read().is_some()
+    }
+
     pub fn swap_chain(&self) -> Option<Dxgi::IDXGISwapChain3> {
         Some(self.swap_chain.read().as_ref()?.raw.clone())
     }
@@ -1211,28 +1242,24 @@ pub(super) struct ShaderCacheValue {
     shader: CompiledShader,
 }
 
+/// Downhill Revived (finding 223, upstream gfx-rs/wgpu#10805 for #10547): owned bytecode, never
+/// the compiler's blob. The shader cache hands clones to pipelines made on several threads, and
+/// the reference count of FXC's `ID3DBlob` (d3dcompiler_47) is not atomic: a lost update freed a
+/// blob the cache still held.
 #[derive(Clone)]
-pub(super) enum CompiledShader {
-    Dxc(Direct3D::Dxc::IDxcBlob),
-    Fxc(Direct3D::ID3DBlob),
-    Precompiled(Vec<u8>),
+pub(super) struct CompiledShader(Arc<[u8]>);
+
+impl From<&[u8]> for CompiledShader {
+    fn from(bytecode: &[u8]) -> Self {
+        Self(Arc::from(bytecode))
+    }
 }
 
 impl CompiledShader {
     fn create_native_shader(&self) -> Direct3D12::D3D12_SHADER_BYTECODE {
-        match self {
-            CompiledShader::Dxc(shader) => Direct3D12::D3D12_SHADER_BYTECODE {
-                pShaderBytecode: unsafe { shader.GetBufferPointer() },
-                BytecodeLength: unsafe { shader.GetBufferSize() },
-            },
-            CompiledShader::Fxc(shader) => Direct3D12::D3D12_SHADER_BYTECODE {
-                pShaderBytecode: unsafe { shader.GetBufferPointer() },
-                BytecodeLength: unsafe { shader.GetBufferSize() },
-            },
-            CompiledShader::Precompiled(shader) => Direct3D12::D3D12_SHADER_BYTECODE {
-                pShaderBytecode: shader.as_ptr().cast(),
-                BytecodeLength: shader.len(),
-            },
+        Direct3D12::D3D12_SHADER_BYTECODE {
+            pShaderBytecode: self.0.as_ptr().cast(),
+            BytecodeLength: self.0.len(),
         }
     }
 }
@@ -1412,14 +1439,19 @@ impl crate::Surface for Surface {
                     }
                     SurfaceTarget::WndHandle(hwnd) => {
                         profiling::scope!("IDXGIFactory2::CreateSwapChainForHwnd");
-                        unsafe {
-                            self.factory.CreateSwapChainForHwnd(
-                                &device.present_queue,
-                                hwnd,
-                                &desc,
-                                None,
-                                None,
-                            )
+                        // Downhill Revived: retain the system factory for error recovery.
+                        let create = |factory: &Dxgi::IDXGIFactory2| unsafe {
+                            factory.CreateSwapChainForHwnd(&device.present_queue, hwnd, &desc, None, None)
+                        };
+                        let mut proxy = self.presentation_factory.write();
+                        if let Some(factory) = proxy.as_ref() {
+                            create(factory).or_else(|err| {
+                                log::warn!("Presentation proxy refused the swap chain: {err}");
+                                *proxy = None;
+                                create(&self.factory)
+                            })
+                        } else {
+                            create(&self.factory)
                         }
                     }
                 };
@@ -1526,6 +1558,7 @@ impl crate::Surface for Surface {
             waitable,
             acquired_count: 0,
             present_mode: config.present_mode,
+            skip_vsync_once: false,
             format: config.format,
             size: config.extent,
         });
@@ -1633,11 +1666,12 @@ impl crate::Queue for Queue {
         let sc = swapchain.as_mut().unwrap();
         sc.acquired_count -= 1;
 
+        let skip_vsync = mem::take(&mut sc.skip_vsync_once);
         let (interval, flags) = match sc.present_mode {
             // We only allow immediate if ALLOW_TEARING is valid.
             wgt::PresentMode::Immediate => (0, Dxgi::DXGI_PRESENT_ALLOW_TEARING),
             wgt::PresentMode::Mailbox => (0, Dxgi::DXGI_PRESENT::default()),
-            wgt::PresentMode::Fifo => (1, Dxgi::DXGI_PRESENT::default()),
+            wgt::PresentMode::Fifo => (u32::from(!skip_vsync), Dxgi::DXGI_PRESENT::default()),
             m => unreachable!("Cannot make surface with present mode {m:?}"),
         };
 

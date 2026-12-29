@@ -55,9 +55,11 @@ use parking_lot::{Mutex, RwLock};
 use naga::FastHashMap;
 use wgt::InternalCounter;
 
-use semaphore_list::SemaphoreList;
-
-use crate::vulkan::semaphore_list::{SemaphoreListMode, SemaphoreType};
+// Downhill Revived (finding 201): public, hidden, for the renderer crate's test of what a submit's
+// timeline values are (tests/semaphore_values.rs); wgpu-hal's own tests need dev-dependencies
+// outside the renderer's lock.
+#[doc(hidden)]
+pub use semaphore_list::{SemaphoreList, SemaphoreListMode, SemaphoreType};
 
 const MAX_TOTAL_ATTACHMENTS: usize = crate::MAX_COLOR_ATTACHMENTS * 2 + 1;
 
@@ -486,6 +488,9 @@ struct DeviceShared {
     render_passes: Mutex<FastHashMap<RenderPassKey, vk::RenderPass>>,
     // Downhill Revived: survives command-pool resets; all access uses this one lock.
     framebuffers: Mutex<FastHashMap<FramebufferKey, Arc<Framebuffer>>>,
+    // Downhill Revived: one view per swapchain image and view description, kept until the
+    // swapchain's resources are released, so its framebuffer is found in the cache above.
+    surface_views: Mutex<FastHashMap<SurfaceViewKey, (vk::ImageView, ResourceIdentity<vk::ImageView>)>>,
     sampler_cache: Mutex<sampler::SamplerCache>,
     memory_allocations_counter: InternalCounter,
 
@@ -508,6 +513,9 @@ impl Drop for DeviceShared {
     fn drop(&mut self) {
         // Downhill Revived: destroy cached children before their render passes/device.
         self.framebuffers.lock().clear();
+        for (_, (raw, _)) in self.surface_views.lock().drain() {
+            unsafe { self.raw.destroy_image_view(raw, None) };
+        }
         for &raw in self.render_passes.lock().values() {
             unsafe { self.raw.destroy_render_pass(raw, None) };
         }
@@ -528,6 +536,32 @@ impl DeviceShared {
             .lock()
             .retain(|key, _| !key.attachment_identities.contains(&identity));
     }
+
+    // Downhill Revived: the kept views of these swapchain images, destroyed when the swapchain's
+    // resources are released (after its device wait; no command may use them any more).
+    fn forget_surface_views(&self, images: &[vk::Image]) {
+        let gone: Vec<(vk::ImageView, ResourceIdentity<vk::ImageView>)> = {
+            let mut views = self.surface_views.lock();
+            let keys: Vec<SurfaceViewKey> = views.keys().filter(|k| images.contains(&k.image)).cloned().collect();
+            keys.iter().filter_map(|k| views.remove(k)).collect()
+        };
+        for (raw, identity) in gone {
+            self.invalidate_framebuffers(identity);
+            unsafe { self.raw.destroy_image_view(raw, None) };
+        }
+    }
+}
+
+/// Downhill Revived: what a swapchain image's view is made from (`create_texture_view`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SurfaceViewKey {
+    image: vk::Image,
+    format: vk::Format,
+    view_type: vk::ImageViewType,
+    aspect: vk::ImageAspectFlags,
+    mips: (u32, u32),
+    layers: (u32, u32),
+    usage: vk::ImageUsageFlags,
 }
 
 pub struct Device {
@@ -741,6 +775,8 @@ pub struct Texture {
     format: wgt::TextureFormat,
     copy_size: crate::CopyExtent,
     identity: ResourceIdentity<vk::Image>,
+    /// Downhill Revived: a swapchain image (its views are kept, `DeviceShared::surface_views`).
+    surface_image: bool,
 
     // The `drop_guard` field must be the last field of this struct so it is dropped last.
     // Do not add new fields after it.
@@ -777,6 +813,8 @@ pub struct TextureView {
     dimension: wgt::TextureViewDimension,
     texture_identity: ResourceIdentity<vk::Image>,
     view_identity: ResourceIdentity<vk::ImageView>,
+    /// Downhill Revived: owned by `DeviceShared::surface_views`, not destroyed with the view.
+    surface_cached: bool,
 }
 
 impl crate::DynTextureView for TextureView {}
@@ -850,6 +888,10 @@ struct Temp {
     marker: Vec<u8>,
     buffer_barriers: Vec<vk::BufferMemoryBarrier<'static>>,
     image_barriers: Vec<vk::ImageMemoryBarrier<'static>>,
+    // Downhill Revived: each barrier with its own source and destination stages, grouped into
+    // one vkCmdPipelineBarrier per stage pair (`transition_buffers`, `transition_textures`).
+    buffer_staged: Vec<(vk::PipelineStageFlags, vk::PipelineStageFlags, vk::BufferMemoryBarrier<'static>)>,
+    image_staged: Vec<(vk::PipelineStageFlags, vk::PipelineStageFlags, vk::ImageMemoryBarrier<'static>)>,
 }
 
 impl Temp {
@@ -857,6 +899,8 @@ impl Temp {
         self.marker.clear();
         self.buffer_barriers.clear();
         self.image_barriers.clear();
+        self.buffer_staged.clear();
+        self.image_staged.clear();
     }
 
     fn make_c_str(&mut self, name: &str) -> &CStr {
@@ -1475,25 +1519,38 @@ fn map_host_oom_and_ioca_err(err: vk::Result) -> crate::DeviceError {
     map_host_oom_err(err)
 }
 
-/// Maps
-///
-/// - VK_ERROR_OUT_OF_HOST_MEMORY
-/// - VK_ERROR_OUT_OF_DEVICE_MEMORY
-/// - VK_PIPELINE_COMPILE_REQUIRED_EXT
-/// - VK_ERROR_INVALID_SHADER_NV
-fn map_pipeline_err(err: vk::Result) -> crate::DeviceError {
-    // We don't use VK_EXT_pipeline_creation_cache_control
-    // VK_PIPELINE_COMPILE_REQUIRED_EXT
-    // We don't use VK_NV_glsl_shader
-    // VK_ERROR_INVALID_SHADER_NV
-    map_host_device_oom_err(err)
+/// Downhill Revived (findings 176, 278): a result of vkCreateGraphicsPipelines or
+/// vkCreateComputePipelines other than VK_ERROR_DEVICE_LOST is that pipeline's failure, a
+/// [`crate::PipelineError::Linkage`] (wgpu-core: an internal error of that pipeline) naming the
+/// result, not a device error, which wgpu-core answers by losing the device. The Vulkan spec leaves
+/// the device usable after a failed pipeline creation. PowerVR Rogue's driver (1.13) returns
+/// VK_ERROR_OUT_OF_HOST_MEMORY for every shader its compilers refuse (finding 176); PowerVR
+/// B-Series drivers return VK_ERROR_UNKNOWN for some pipelines (finding 278), which upstream maps to
+/// `DeviceError::Unexpected` and so loses the device ("Unexpected error variant").
+#[doc(hidden)]
+pub fn map_pipeline_creation_err(err: vk::Result, stages: wgt::ShaderStages) -> crate::PipelineError {
+    match err {
+        vk::Result::ERROR_DEVICE_LOST => crate::PipelineError::Device(get_lost_err()),
+        e => crate::PipelineError::Linkage(
+            stages,
+            alloc::format!("the driver did not create the pipeline ({e:?})"),
+        ),
+    }
 }
 
 /// Returns [`crate::DeviceError::Unexpected`] or panics if the `internal_error_panic`
 /// feature flag is enabled.
+///
+/// Downhill Revived (finding 278): logs the result (at most 8 times), which upstream drops, so a
+/// lost device's "Unexpected error variant" says what the driver returned.
 fn get_unexpected_err(_err: vk::Result) -> crate::DeviceError {
     #[cfg(feature = "internal_error_panic")]
     panic!("Unexpected Vulkan error: {_err:?}");
+
+    static LOGGED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    if LOGGED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+        log::error!("Vulkan returned {_err:?} ({}), which wgpu-hal reports as an unexpected device error", _err.as_raw());
+    }
 
     #[allow(unreachable_code)]
     crate::DeviceError::Unexpected

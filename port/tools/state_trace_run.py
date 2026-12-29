@@ -14,7 +14,7 @@ under build/. The game runs headless (DHD_HEADLESS=1, no window) and ends itself
 field (DHD_STATE_STOP); if it hasn't ended after --timeout seconds it is stopped, with whatever it
 started (owned_process), and the run fails.
 
-The recipe (build/audit/h4-state-trace.md, section 7): the virtual clock (DHD_FRAME_CLOCK=1),
+The recipe (finding 081, "The proof: state traces"): the virtual clock (DHD_FRAME_CLOCK=1),
 no movies, no memory card, no sound device, native renderer, default settings only
 (DHD_SETTINGS=none), a pinned race seed, and field- or race-clock-keyed pad scripts. The race
 scenario needs DHD_RACE_SYNC=1 for its race-clock pad (the same route bench_race.py uses); that starts a 30 s heartbeat thread that only reads and prints."""
@@ -29,9 +29,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import game_lock  # noqa: E402
 import owned_process  # noqa: E402
 
-DEFAULT_ISO = ''
+# the test tools' disc image: DHD_TEST_ISO (the game itself never reads it; DHD_ISO would override
+# dhd.ini in every game started from that environment, the player's own included)
+DEFAULT_ISO = os.environ.get('DHD_TEST_ISO', '')
 WINDOWS_EXE = 'build/host64-exe/dhd64.exe'  # build_host64.py's default output
 LINUX_EXE = 'build/host64-linux/dhd64'
 LINUX_ISO = os.environ.get('DHD_LINUX_ISO', '')  # the disc image as the Linux side sees it
@@ -67,9 +70,10 @@ OPTIONS_NAV = '0:triangle|cross,15:down,15:down,15:cross'
 
 
 def track_nav(index):
-    """RACE_NAV with the track selector moved down `index` unlocked rows first."""
+    """RACE_NAV with the track chooser moved right `index` unlocked tracks first (down does not move
+    it: until finding 193 every raceN scenario raced Mt. Midoule FR)."""
     prefix, suffix = RACE_NAV.split('18@4C7F38=1:cross', 1)
-    return prefix + '18@4C7F38=1+240:down,' * index + '18@4C7F38=1+240:cross' + suffix
+    return prefix + '18@4C7F38=1+240:right,' * index + '18@4C7F38=1+240:cross' + suffix
 
 
 # name -> (DHD_NAV script, extra env, default fields, what it covers).
@@ -165,7 +169,7 @@ def main():
     log_path = out_dir / (args.name + '.log')
     print(f'{args.scenario}: {fields} fields, exe {exe} (sha256 {sha[:16]}...), log {log_path}')
     start = time.monotonic()
-    with open(log_path, 'wb') as log:
+    with game_lock.held('state_trace ' + args.name), open(log_path, 'wb') as log:  # untimed: the virtual clock
         process = owned_process.run([str(exe)], timeout=args.timeout, cwd=str(out_dir), env=env, stdout=log,
                                     stderr=subprocess.STDOUT)
     status = 'timeout' if process.timed_out else 'ok'

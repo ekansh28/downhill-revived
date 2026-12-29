@@ -12,32 +12,45 @@ game program byte for byte, built for the PC with the PS2 hardware replaced by n
 **[Players' guide](docs/PLAYING.md)** (controls, online, texture packs, settings) ·
 **[Support on Ko-fi](https://ko-fi.com/skuza)**
 
+<a href="https://recomplauncher.com/game/downhill-revived"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 ## Features
 
 - A launcher with the settings, updates, release notes and the public online races.
 - A native renderer (Direct3D 12, Vulkan or Metal), 60 fps or more (up to 240) with even frame
   pacing, 1x to 8x resolution, Hor+ widescreen at any shape, windowed, borderless or fullscreen.
-- Online races for 2 to 4 players (experimental), public or private with a code.
-- PC SETTINGS in the game's own OPTIONS menu, a sharp font, Unlock All, the movies, memory card
-  saves, PCSX2 texture packs, mouse in the menus, Discord Rich Presence.
+- Online races for 2 to 10 players (experimental), public or private with a code; after your
+  finish you watch the others ride to the line.
+- REVIVED SETTINGS in the game's own OPTIONS menu, a sharp font, Unlock All, the movies, memory
+  card saves, PCSX2 texture packs, mouse in the menus, Discord Rich Presence.
 - Controllers (Xbox, DualSense, DualShock 4, Switch Pro, 8BitDo and most others) and full
-  keyboard play.
+  keyboard play, with your own keys and buttons (in the game or the launcher).
 - Automatic updates that never touch your settings or saves.
 
 The full list and the known gaps: [docs/PLAYING.md](docs/PLAYING.md).
 
 ## Getting started
 
-1. Download `DownhillRevived-<version>-win.zip` from the
-   [Releases](https://github.com/skuza-oss/downhill-revived/releases/latest) page and unzip it
-   into a folder you can write to (not Program Files).
-2. Run `DownhillRevived.exe` and press PLAY.
+1. Download the installer `DownhillRevived-<version>-win-setup.exe` from the
+   [Releases](https://github.com/skuza-oss/downhill-revived/releases/latest) page and run it (no
+   administrator rights needed). It isn't code-signed, so SmartScreen may ask: **More info** >
+   **Run anyway**. Or take `DownhillRevived-<version>-win.zip` and unzip it into a folder you can
+   write to (not Program Files) for a portable copy.
+2. Start Downhill Revived and press PLAY.
 3. The first time, choose your `.iso` of the **USA disc (SCUS-97177)**. It is checked and
    remembered.
 
-Mac and Linux (experimental): take the `-mac-experimental` or `-linux-experimental` zip instead;
-its `README.txt` has the details. You need Windows 10/11 64-bit (or an Apple silicon Mac, or Linux
-with glibc 2.35+ and Vulkan) and a Direct3D 12 or Vulkan graphics card.
+Mac and Linux (experimental): the `-mac-experimental.dmg` (drag the app to Applications) or the
+`-linux-experimental.AppImage` (one file, with the launcher's libraries inside; Steam Deck too),
+or their zips. None of the downloads is signed by a developer certificate:
+[docs/PLAYING.md](docs/PLAYING.md#installing) says how to allow them and where your files go. You
+need Windows 10/11 64-bit (or an Apple silicon Mac, or Linux with glibc 2.35+ and Vulkan) and a
+Direct3D 12 or Vulkan graphics card: minimum and recommended specs for every platform are in
+[docs/PLAYING.md](docs/PLAYING.md#system-requirements).
+
+Android (experimental): the `-android-experimental.apk` for arm64 phones and tablets on Android 10
+or later (minimum: a Helio G80 / Snapdragon 680 class phone with 4 GB RAM), with touch controls;
+every online race, as on the PC. The release page says how to install it.
 
 ## Legal notice
 

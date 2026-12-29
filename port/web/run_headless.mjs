@@ -33,7 +33,7 @@ if(args.includes('--game-speed')){let at=0,tick=0,updates=0;gameSpeed=()=>{if(by
   updates++;if(!playing){at=0;return;}if(!at){at=now;tick=t;updates=0;return;}
   if(now-at>=2000){console.error(`game speed: ${((t-tick)*1000/(now-at)).toFixed(1)} race ticks/s, ${(updates*1000/(now-at)).toFixed(1)} updates/s`);at=now;tick=t;updates=0;}};}
 fs.mkdirSync(path.dirname(prefix),{recursive:true});
-const env={DHD_ISO:option('--iso',process.env.DHD_ISO||''),
+const env={DHD_ISO:option('--iso',process.env.DHD_ISO||process.env.DHD_TEST_ISO||''),
   DHD_HEADLESS:'1',DHD_FRAME_CLOCK:'1',DHD_SKIP_MOVIES:'1',DHD_MEMCARD:'0',DHD_SND_OFF:'1',
   DHD_RENDER:'native',DHD_SETTINGS:'none',DHD_STATE_TRACE:prefix,DHD_STATE_STOP:String(fields),
   DHD_STATE_EXE:crypto.createHash('sha256').update(fs.readFileSync(modulePath)).digest('hex'),
@@ -128,8 +128,8 @@ const impl={
   host_service_mouse_state:a=>{span(a,36).fill(0);},
   host_service_host_game_options_read:()=>0,host_service_host_setting_locked:()=>0,
   host_service_host_setting_save:()=>0,host_service_movie_update:()=>0,host_service_movie_playing:()=>0,
-  host_service_host_poll_dump:()=>0,
-  host_service_graphics_threaded:()=>1,host_service_texpack_available:()=>0,
+  host_service_host_poll_dump:()=>0,host_service_host_came_back:()=>0,
+  host_service_graphics_threaded:()=>1,host_service_texpack_available:()=>0,host_service_gs_scale:()=>0,
   host_pacing_period:()=>1/60,
 };
 const noops=`host_sleep_ms host_wait_wall host_dpi_aware host_callbacks_drain host_frame_registers host_frame_video host_capture_name
@@ -139,8 +139,10 @@ host_service_host_init host_service_host_console_init host_service_host_settings
 host_service_movie_prepare host_service_movie_start host_service_movie_audio host_service_graphics_wait host_service_graphics_shutdown
 host_service_gs_vsync host_service_gs_pump_messages host_service_gs_window_title host_service_gs_native_view
 host_service_gs_window_apply host_service_gs_present_options_apply host_service_gs_window_close
-host_service_text_input_begin host_service_text_input_end host_service_host_backtrace host_service_presence`.split(/\s+/);
+host_service_text_input_begin host_service_text_input_end host_service_host_backtrace host_service_presence host_service_touch_field
+host_service_net_get_lobby host_service_clipboard_set`.split(/\s+/);
 for(const n of noops)impl[n]=()=>{};
+impl.host_service_net_offered=()=>0;  // as www/net.js: no online in the browser (finding 143)
 for(const n of ['host_service_net_racing','host_service_net_seconds','host_service_net_server_ms','host_heartbeat_eip','host_service_launcher_open'])impl[n]=()=>0;
 const metadata=JSON.parse(fs.readFileSync(option('--imports',path.join(root,'build/web/imports.json'))));
 const coreBytes=fs.readFileSync(modulePath),threaded=definesSharedMemory(coreBytes);

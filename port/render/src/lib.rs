@@ -14,6 +14,7 @@
 //! | `abi` | F0a | the `#[repr(C)]` mirrors of the header (frozen) |
 //! | `ffi`, `guard`, `host`, `log`, `shaders` | F0b | exports, MXCSR guard and `Owned`, host log, logger, WGSL |
 //! | `device` | A2 | the process's one device |
+//! | `lost` | 171 | a lost device: noticed, its reason logged once (the game then ends) |
 //! | `exact::pipelines` | A2 | raster.wgsl's compute pipelines |
 //! | `exact::{buffers, encoder, readback}` | A3 (B1: wasm readback) | the 11 buffers, the open encoder and pass, reads |
 //! | `exact::display` | A4 | the display texture, scanout's bind group, capture |
@@ -37,7 +38,17 @@ pub mod ffi;
 pub mod guard;
 pub mod host;
 pub mod log;
+pub mod lost;
+pub mod memory;
+mod loss_context;
+#[cfg(all(windows, feature = "native"))]
+mod reflex;
+#[cfg(all(windows, feature = "native"))]
+pub(crate) mod dlss;
 pub mod shaders;
+pub mod startup;
+#[cfg(target_os = "android")]
+mod phone_defaults;
 
 /// The texture packs' PNG decoder (port/gs/texpack.c), on every native platform.
 #[cfg(feature = "native")]
@@ -98,22 +109,33 @@ pub mod exact {
 /// Presentation: a surface on the window (Win32 HWND natively, the OffscreenCanvas in the
 /// browser) and present.wgsl's pass for exact frames.
 pub mod present {
+    pub mod counter;
+    pub mod font8x8;
+    pub mod picture;
     pub mod pipe;
     pub mod surface;
+    pub mod touch;
 }
 
 /// The native renderer's GPU half (once the retired C path's gpu_wgpu_native.inc, last at
 /// render/rust 3882d5576). C (`native_core.inc`)
 /// records; the render thread hands each picture over as a `DhdrPicture`.
 pub mod native {
+    #[cfg(feature = "native")]
+    mod aa;
     pub mod arenas;
     pub mod convert;
+    #[cfg(not(target_arch = "wasm32"))]
+    pub mod gpu_stats;
+    pub mod hud;
     pub mod init;
     pub mod pipelines;
     pub mod present;
     pub mod render;
+    pub mod scale;
     pub mod scanout;
     pub mod shared;
+    pub mod surface_read;
     pub mod surfaces;
     pub mod textures;
     pub mod zread;
@@ -136,9 +158,13 @@ pub mod native {
         pub surfaces: surfaces::Surfaces,
         pub converts: convert::Converts,
         pub display: scanout::Display,
+        /// Frame Warp's scene without the HUD (`hud.rs`, finding 285).
+        pub hud: hud::Hud,
         pub pass: render::Pass,
         pub presenter: present::Presenter,
         pub zread: zread::ZRead,
+        /// A colour surface's read for the EE in flight (`surface_read.rs`, finding 250).
+        pub surface_read: Option<surface_read::Reading>,
     }
 
     /// One picture as C handed it over (`DhdrPicture`), with its arrays as slices. Built by
@@ -148,7 +174,7 @@ pub mod native {
         pub commands: &'a [DhdrCommand],
         pub converts: &'a [DhdrConvert],
         pub surfaces: &'a [DhdrSurfaceInfo],
-        /// The scanned-out surface, or -1.
+        /// The scanned-out surface, -1 (none: the last picture stays) or `abi::DISPLAY_OFF` (black).
         pub display_surface: i32,
         pub display: [u32; 12],
         /// `movie_on`: the movie frame (width, height, RGBA8 pixels), shown instead.
