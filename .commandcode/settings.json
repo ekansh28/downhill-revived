@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Shell(node --check port/web/host/deploy.mjs)",
+      "Shell(node -e const fs=require('fs');const html=fs.readFileSync('port/web/www/index.html','utf8');const key='54AevnF2KaFE98rJTesCIhkw';const filled=html.replace(/(<input\\b[^>]*\\bid=\"accessCode\"[^>]*)>/, ' value=\"'+key+'\">');const m=filled.match(/<input[^>]*id=\"accessCode\"[^>]*>/);console.log('changed:',filled!==html);console.log(m[0]);)",
+      "Shell(python tools/check_tree.py port/web/host/deploy.mjs)"
+    ],
+    "deny": [],
+    "defaultMode": "default"
+  }
+}

@@ -19,8 +19,10 @@
 //     }
 //   }
 // --new-key makes a new private key (the old link stops working) and stores it as the Worker's
-// DISC_KEY secret and in site.local.json; --link prints the private link again. Everything staged
-// goes to build/web-host/.
+// DISC_KEY secret and in site.local.json; --link prints the private link again. The staged home page
+// has that key already in the access-code box, so a visitor plays at once; the key stays in
+// site.local.json and under build/web-host/ only, never in the repository. Everything staged goes
+// to build/web-host/.
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -121,6 +123,18 @@ if (site.embed) {
   if (e.color) html = html.replace(/<meta name="theme-color" content="[^"]*">/, `<meta name="theme-color" content="${esc(e.color)}">`);
   fs.writeFileSync(page, html);
   console.log(`deploy: link preview "${e.title}"${e.image ? ' with its card' : ''}`);
+}
+// The site's disc key (site.local.json "disc.key"): the staged home page's access-code box is
+// prefilled with it, so a visitor plays at once without opening the private link. site.local.json is
+// never committed and this page lives under build/web-host/, so the key stays out of the repository.
+if (site.disc?.key) {
+  const page = path.join(pub, 'index.html');
+  const key = String(site.disc.key).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+  const html = fs.readFileSync(page, 'utf8');
+  const filled = html.replace(/(<input\b[^>]*\bid="accessCode"[^>]*)>/, `$1 value="${key}">`);
+  if (filled === html) die('index.html has no accessCode input to prefill');
+  fs.writeFileSync(page, filled);
+  console.log('deploy: the home page prefills the disc access code');
 }
 fs.writeFileSync(path.join(pub, '_headers'), [
   '/*', '  Cross-Origin-Opener-Policy: same-origin', '  Cross-Origin-Embedder-Policy: require-corp',
