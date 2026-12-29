@@ -172,6 +172,7 @@ in `online/server/wrangler.jsonc`, player defaults are `port/render/settings/src
 
 ## What players get
 
+- The browser build can be self-hosted with the owner's disc streamed to it (`port/web/host`, finding 299).
 - Managed launches through RecompLauncher defer updates to it (finding 286). The desktop
   launcher tests and remaps four controllers with a live diagram (288). Touch players can
   use the stick and D-pad together and change stick range and opacity (289).

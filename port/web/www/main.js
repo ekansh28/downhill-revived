@@ -126,6 +126,7 @@ function discProgress(d) {
   $('discState').hidden = false; $('discPause').hidden = !d.kept;
   if (!d.kept) { $('discState').textContent = 'The game is not kept in this browser (no room for it): it streams from the site every time.'; return; }
   if (d.stored >= d.count) { $('discState').textContent = 'The whole game is in this browser: nothing streams any more.'; $('discPause').hidden = true; return; }
+  if (d.full) { $('discState').textContent = `No more room in this browser: ${Math.floor(d.stored / d.count * 100)}% of the game is kept, the rest streams.`; $('discPause').hidden = true; return; }
   const track = d.track && d.track.stored < d.track.count ? ` This room's track comes first: ${Math.floor(d.track.stored / d.track.count * 100)}%.` : '';
   $('discState').textContent = `Downloading the game into this browser: ${Math.floor(d.stored / d.count * 100)}% (${mib(d.stored)} of ${mib(d.count)})` +
     (discPaused ? ', paused.' : d.filling ? '.' : ', paused while you ride.') + track;
@@ -242,7 +243,6 @@ siteReady = fetch('site.json', { cache: 'no-store' }).then(r => r.ok ? r.json() 
     navigator.storage?.persist?.().catch(() => {});  // keep the disc's copy when the browser is short of space
     start({ discUrl: `/disc/${encodeURIComponent(k)}`, env }); };
   $('hosted').hidden = $('hostedNote').hidden = false;
-  if (unsupported) { $('hostedNote').hidden = true; return; }  // the problem box says why; nothing to warm
   if (valid(key)) {
     warmDisc(`/disc/${encodeURIComponent(key)}`);
     $('hosted').onclick = () => play(key);

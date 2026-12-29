@@ -207,7 +207,7 @@ function progress() {
     priorityDone = true;
     postMessage({ type: 'log', text: `disc: ${track.name || "the room's track"} is in this browser (${(track.count * BLOCK / 2 ** 20).toFixed(0)} MiB)` });
   }
-  postMessage({ type: 'progress', stored, count, block: BLOCK, kept: !!copy, filling: !!copy && !full && stored < count && !paused && !riding,
+  postMessage({ type: 'progress', stored, count, block: BLOCK, kept: !!copy, full, filling: !!copy && !full && stored < count && !paused && !riding,
     net: stats.net, avgMs: stats.net ? stats.netMs / stats.net : 0, worstMs: stats.worst, local: stats.local, boot: bootOrder.length,
     track });
   if (bootOrder.length) postMessage({ type: 'boot', order: bootOrder.slice() });
