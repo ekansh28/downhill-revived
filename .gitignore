@@ -83,3 +83,6 @@ docs/private/
 
 # Rust build output (cargo)
 port/render/**/target/
+
+# local web host settings
+port/web/host/site.local.json
