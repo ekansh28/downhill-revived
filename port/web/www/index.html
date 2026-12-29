@@ -75,6 +75,16 @@
   #disc { max-width: 100%; color: var(--gold); font-weight: 700; font-size: clamp(.75rem, 2.8cqh, 1rem);
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #disc:empty { display: none; }
+  /* a site with its own disc (port/web/host): only its Play button, not the ISO picker */
+  body.site-disc .own-disc { display: none; }
+  .access, .access input { width: 100%; }
+  .access { display: flex; flex-direction: column; gap: .3rem; margin-bottom: 1rem; text-align: left; }
+  .access input { font: inherit; padding: .5rem .7rem; color: var(--snow); background: var(--deep); border: 1px solid var(--line); }
+  .access[hidden], #hosted[hidden], #hostedNote[hidden], #discState[hidden], #discPause[hidden] { display: none; }
+  .disc-wait { position: fixed; z-index: 6; left: 50%; top: 72px; transform: translateX(-50%); padding: .3rem .7rem;
+    background: var(--gold); color: var(--night); font-weight: 700; }
+  .disc-wait[hidden] { display: none; }
+  #discState { flex-basis: 100%; margin: 0; font: .78rem var(--mono); color: var(--lilac); }
   #iso { position: absolute; width: 1px; height: 1px; opacity: 0; }
   #start { margin-top: 4.4cqh; }
   .note { margin: 3.6cqh 0 0; color: #f8e6ee; font-size: clamp(.68rem, 2.4cqh, .9rem); }
@@ -154,24 +164,33 @@
     <div class="setup">
       <div class="pick">
         <h1>Drop in</h1>
-        <label class="drop" for="iso">
+        <!-- a site with its own disc (port/web/host), for whoever has its private link or code: main.js -->
+        <div class="access" id="accessRow" hidden>
+          <label for="accessCode">Access code or invite link</label>
+          <input id="accessCode" type="password" autocomplete="current-password" spellcheck="false">
+        </div>
+        <button id="hosted" class="btn" type="button" hidden><span>Play this site's disc</span></button>
+        <p class="note" id="hostedNote" role="status" hidden>Starts at once: the game streams as you play and downloads into this browser in the background, so later visits load from here.</p>
+        <label class="drop own-disc" for="iso">
           <svg viewBox="0 0 48 48" aria-hidden="true"><circle cx="24" cy="24" r="21" fill="none" stroke="currentColor" stroke-width="3"/><circle cx="24" cy="24" r="6" fill="none" stroke="currentColor" stroke-width="3"/><path d="M24 9 A15 15 0 0 1 39 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" opacity=".55"/></svg>
           <strong>Drop your .iso here</strong>
           <small>or click to choose it</small>
           <span id="disc"></span>
         </label>
         <input type="file" id="iso" accept=".iso,.bin,.img">
-        <button id="start" class="btn" disabled><span>Start</span></button>
-        <p class="note">USA disc (SCUS-97177) &middot; Chrome or Edge &middot; nothing is uploaded</p>
+        <button id="start" class="btn own-disc" disabled><span>Start</span></button>
+        <p class="note own-disc">USA disc (SCUS-97177) &middot; Chrome or Edge &middot; nothing is uploaded</p>
       </div>
     </div>
   </div>
 
   <div class="tools">
     <div id="status">Ready</div>
+    <button id="discPause" class="ghost" type="button" hidden><span>Pause disc download</span></button>
     <button id="controlsButton" class="ghost" type="button"><span>Controls</span></button>
     <button id="logButton" class="ghost" type="button"><span>Log</span></button>
     <button id="fullscreen" class="ghost" type="button" title="Or double-click the picture"><span>Fullscreen</span></button>
+    <p id="discState" hidden></p>
   </div>
 </main>
 
@@ -191,6 +210,8 @@
   <p class="more">Mouse and gamepads work too. Settings: OPTIONS &gt; REVIVED SETTINGS.</p>
 </div>
 <div class="panel" id="logPanel" hidden><h2>Log</h2><pre id="log"></pre></div>
+
+<div class="disc-wait" id="discWait" hidden>Loading game data from the network&hellip;</div>
 
 <script type="module" src="main.js"></script>
 </body>

@@ -25,6 +25,7 @@ function vk(code) {
   const m = /^Key([A-Z])$/.exec(code); return m ? m[1].charCodeAt(0) : 0;
 }
 let running = false;
+let siteReady = Promise.resolve();  // site.json read (at the end): start waits for it
 addEventListener('keydown', e => { const k = vk(e.code); if (!k || !running || e.altKey || e.ctrlKey || e.metaKey) return;
   Atomics.store(keys, k, 1); e.preventDefault(); });
 addEventListener('keyup', e => { const k = vk(e.code); if (k) Atomics.store(keys, k, 0); });
@@ -118,8 +119,37 @@ async function shape(env) {
   return wide;
 }
 
+// A streamed disc's copy in this browser (disc_store.js): how much is here, and Pause/Resume.
+let gameWorker = null, discPaused = false;
+function discProgress(d) {
+  const mib = n => `${(n * d.block / 2 ** 20).toFixed(0)} MB`;
+  $('discState').hidden = false; $('discPause').hidden = !d.kept;
+  if (!d.kept) { $('discState').textContent = 'The game is not kept in this browser (no room for it): it streams from the site every time.'; return; }
+  if (d.stored >= d.count) { $('discState').textContent = 'The whole game is in this browser: nothing streams any more.'; $('discPause').hidden = true; return; }
+  const track = d.track && d.track.stored < d.track.count ? ` This room's track comes first: ${Math.floor(d.track.stored / d.track.count * 100)}%.` : '';
+  $('discState').textContent = `Downloading the game into this browser: ${Math.floor(d.stored / d.count * 100)}% (${mib(d.stored)} of ${mib(d.count)})` +
+    (discPaused ? ', paused.' : d.filling ? '.' : ', paused while you ride.') + track;
+}
+$('discPause').onclick = () => { discPaused = !discPaused; gameWorker?.postMessage({ type: 'disc-pause', paused: discPaused });
+  $('discPause').firstElementChild.textContent = discPaused ? 'Resume disc download' : 'Pause disc download'; };
+// The game waiting on the network for the streamed disc (disc_store.js sets ctrl[3] while it fetches a
+// block the game is held for): after a moment, a note over the picture, so a slow line never looks
+// like a frozen game.
+function watchDiscWait(ctrl) {
+  let since = 0;
+  const tick = () => {
+    const waiting = Atomics.load(ctrl, 3) === 1 && Atomics.load(ctrl, 0) === 1;
+    since = waiting ? since || performance.now() : 0;
+    $('discWait').hidden = !(since && performance.now() - since > 700);
+    requestAnimationFrame(tick);
+  };
+  tick();
+}
+
 async function start(source) {
-  $('start').disabled = true; $('iso').disabled = true; running = true;
+  await siteReady;  // this site's server, if it is one, before the game reads its settings
+  navigator.storage?.persist?.().catch(() => {});  // keep the saves and the disc when the browser is short of space
+  $('start').disabled = true; $('iso').disabled = true; $('hosted').disabled = true; running = true;
   document.body.classList.add('running'); status.textContent = 'starting';
   const hz = refreshHz();
   try {
@@ -136,6 +166,7 @@ async function start(source) {
   worker.onmessage = e => { const m = e.data;
     if (m.type === 'net') { network(m).catch(e => addLog('P2P: ' + e)); return; }
     if (m.type === 'log') addLog(m.text);
+    else if (m.type === 'disc-wait') watchDiscWait(new Int32Array(m.ctrl.buffer, m.ctrl.byteOffset, 4));
     else if (m.type === 'error') { addLog('ERROR ' + m.text); status.textContent = 'stopped: ' + m.text.split('\n')[0];
       $('logPanel').hidden = false; }
     else if (m.type === 'running') status.textContent = 'running';
@@ -143,10 +174,12 @@ async function start(source) {
     // DHD_CAPTURE_FIELDS (worker.js): the game waits at this field until dhdResume (check_browser.mjs --capture)
     else if (m.type === 'capture') { window.dhdCapture = m.field;
       window.dhdResume = () => { window.dhdCapture = null; worker.postMessage({ type: 'resume' }); }; }
-    else if (m.type === 'status') { status.textContent = `field ${m.field}  ${m.fps.toFixed(1)} fields/s  picture ${m.size}  draws ${m.draws}  batches ${m.dispatches}  readbacks ${m.reads}  sound ${m.sound} s${m.riding ? '  riding' : ''}`;
+    else if (m.type === 'status') { if (m.disc) discProgress(m.disc); if (m.discBoot) window.dhdDiscBoot = m.discBoot;
+      status.textContent = `field ${m.field}  ${m.fps.toFixed(1)} fields/s  picture ${m.size}  draws ${m.draws}  batches ${m.dispatches}  readbacks ${m.reads}  sound ${m.sound} s${m.riding ? '  riding' : ''}`;
       document.title = `DHD ${m.fps.toFixed(1)} fps (field ${m.field})`; window.dhdStatus = m; (window.dhdHistory ??= []).push([m.field, +m.fps.toFixed(2), m.draws]); }
   };
   worker.onerror = e => addLog('worker error: ' + e.message);
+  gameWorker = worker;
   worker.postMessage({ type: 'start', ...source, canvas: offscreen, input, audio, displayHz: await hz }, [offscreen]);
   canvas.focus();
   pollPads();
@@ -169,3 +202,71 @@ const env = Object.fromEntries([...params].filter(([k]) => k.startsWith('env.'))
 // DHD_SETTINGS=none natively.
 if (params.get('iso') === 'test') start({ isoUrl: '/test-iso', env: { DHD_SETTINGS: 'none', ...env } });
 else shape(env);
+
+// A self-hosted site (port/web/host, finding 194) says what it offers in site.json; elsewhere
+// (serve.mjs, any static host) there is none and the page is as above.
+//   server: "same-origin": the site is its own online server, so the game connects there
+//           (?env.DHD_NET_SERVER still wins). No address is written anywhere: it is this page's.
+//   disc: true: the site streams its owner's disc to whoever has its private link, ?disc=KEY. The
+//           key is kept in this browser once used, so the plain address plays it too.
+const DISC_KEY = 'dhd-disc-key';
+// Fast first start: while the player is still on the start card, the blocks the game reads first
+// (the site's boot list, recorded by deploy.mjs from a real start) are fetched by the same URLs the
+// disc store uses, so they wait in the browser's HTTP cache (immutable) and the start reads them
+// locally. Once per browser and disc version: after that they are in the disc's copy.
+async function warmDisc(base) {
+  try {
+    const info = await (await fetch(`${base}/info`, { cache: 'no-store' })).json();
+    const list = info.boot || [], done = `dhd-disc-warm-${info.tag}`;
+    if (!list.length || localStorage.getItem(done)) return;
+    let next = 0, got = 0;
+    const lane = async () => { while (next < list.length && !running) {
+      const i = list[next++];
+      try { await (await fetch(`${base}/${info.tag}/${i}`)).arrayBuffer(); got++; } catch { /* the store fetches it later */ }
+      $('hostedNote').textContent = `Getting the first part of the game ready: ${Math.round(got / list.length * 100)}% (you can press Play now; the rest streams as you play)`; } };
+    await Promise.all(Array.from({ length: 12 }, lane));  // a far edge (0.8 s to the first byte) needs many in flight
+    if (got === list.length) { localStorage.setItem(done, '1'); $('hostedNote').textContent = 'Ready: the game starts fast. The rest streams as you play and downloads into this browser in the background.'; }
+  } catch { /* nothing to warm: the game streams as before */ }
+}
+siteReady = fetch('site.json', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).catch(() => null).then(site => {
+  if (!site) return;
+  if (site.server === 'same-origin' && !('DHD_NET_SERVER' in env))
+    env.DHD_NET_SERVER = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`;
+  if (!site.disc) return;
+  document.body.classList.add('site-disc');  // this site's disc only: the ISO picker goes (index.html)
+  let key = params.get('disc') || '';
+  try { if (key) localStorage.setItem(DISC_KEY, key); else key = localStorage.getItem(DISC_KEY) || ''; } catch { /* no storage */ }
+  if (params.has('disc')) history.replaceState(null, '', location.pathname + location.search.replace(/([?&])disc=[^&]*&?/, '$1').replace(/[?&]$/, ''));
+  const valid = k => /^[\w-]{8,128}$/.test(k);
+  const play = k => { $('hosted').disabled = true;
+    navigator.storage?.persist?.().catch(() => {});  // keep the disc's copy when the browser is short of space
+    start({ discUrl: `/disc/${encodeURIComponent(k)}`, env }); };
+  $('hosted').hidden = $('hostedNote').hidden = false;
+  if (unsupported) { $('hostedNote').hidden = true; return; }  // the problem box says why; nothing to warm
+  if (valid(key)) {
+    warmDisc(`/disc/${encodeURIComponent(key)}`);
+    $('hosted').onclick = () => play(key);
+    return;
+  }
+  // This device hasn't opened the invite link: the same button, with the access code asked once
+  // (checked against the site, then kept in this browser like the link's).
+  $('accessRow').hidden = false;
+  $('hostedNote').textContent = 'First time on this device: paste the access code, or open your invite link once. This device then remembers it.';
+  const codeProblem = text => { $('hostedNote').textContent = text; $('accessCode').focus(); $('accessCode').select(); };
+  const tryCode = async () => {
+    const k = $('accessCode').value.trim().replace(/^.*[?&]disc=/, '').replace(/[&#].*$/, '');  // a whole link pasted works too
+    if (!k) { codeProblem('Paste the access code (or the whole invite link) first.'); return; }
+    if (!valid(k)) { codeProblem('That is not an access code: paste the part after disc= in your invite link, or the whole link.'); return; }
+    $('hosted').disabled = true; $('hostedNote').textContent = 'Checking the code\u2026';
+    const ok = await fetch(`/disc/${encodeURIComponent(k)}/info`, { cache: 'no-store' }).then(r => r.ok ? 'ok' : r.status === 404 ? 'wrong' : 'down', () => 'down');
+    $('hosted').disabled = false;
+    if (ok === 'wrong') { codeProblem('That code does not open this site. Check it, or ask your friend for a new invite link.'); return; }
+    if (ok === 'down') { codeProblem('The site did not answer: check your connection and try again.'); return; }
+    try { localStorage.setItem(DISC_KEY, k); } catch { /* no storage: this session only */ }
+    $('accessRow').hidden = true;
+    $('hostedNote').textContent = 'Starting: the game streams as you play. This device remembers the code.';
+    play(k);
+  };
+  $('hosted').onclick = tryCode;
+  $('accessCode').addEventListener('keydown', e => { if (e.key === 'Enter') tryCode(); });
+});

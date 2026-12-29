@@ -22,6 +22,7 @@
 // shows it and leaves its numbers for the status line here.
 import { createNet } from './net.js';
 import { createVfs } from './vfs.js';
+import { createRemoteDisc } from './disc_remote.js';
 import { thunks } from './thunks.js';
 import { createSettings, BROWSER_PC_SETTINGS, RENDERER_LIVE } from './settings.js';
 import { startRenderer, renderImports, definesSharedMemory, shareSafeDecoding, Q, QI, STAT, ENV_SCRATCH } from './graphics_common.js';
@@ -30,7 +31,9 @@ const post = (type, data) => postMessage({ type, ...data });
 const say = text => post('log', { text });
 let resumeCapture = null;   // DHD_CAPTURE_FIELDS (below): the page's 'resume' after its screenshot
 onmessage = e => { if (e.data.type === 'start') start(e.data).catch(err => { post('error', { text: String(err?.stack || err) }); });
-  else if (e.data.type === 'resume') { const r = resumeCapture; resumeCapture = null; r?.(); } };
+  else if (e.data.type === 'resume') { const r = resumeCapture; resumeCapture = null; r?.(); }
+  else if (e.data.type === 'disc-pause') discPause(e.data.paused); };
+let discPause = () => {};  // the page's Pause disc download (a streamed disc only)
 
 // ---- the disc: 1 MiB blocks, a few kept ----
 function discSource(m) {
@@ -81,8 +84,10 @@ async function start(m) {
   if (threaded) shareSafeDecoding();
   const [coreModule, graphicsModule, queueModule, vuModule] = await Promise.all([WebAssembly.compile(coreBytes), WebAssembly.compile(graphicsBytes),
     threaded ? WebAssembly.compileStreaming(fetch('build/gqueue.wasm')) : null, threaded ? WebAssembly.compileStreaming(fetch('build/vu.wasm')) : null]);
-  const disc = discSource(m);
-  say(`disc: ${(disc.size / 2 ** 30).toFixed(2)} GiB`);
+  // m.discUrl: this site's own disc (port/web/host, ?disc=KEY; disc_remote.js), else the player's file
+  const disc = m.discUrl ? await createRemoteDisc(m.discUrl, say, undefined, ctrl => post('disc-wait', { ctrl })) : discSource(m);
+  if (!m.discUrl) say(`disc: ${(disc.size / 2 ** 30).toFixed(2)} GiB`);
+  else discPause = p => disc.pause(p);
   const keys = new Uint8Array(m.input, 0, 256), pads = new Int32Array(m.input, 256, 32);  // main.js: players 1-4
   const mouse = new Int32Array(m.input, 384, 16);  // main.js: HostMouse, then [12] riding
   const ring = { head: new Int32Array(m.audio, 0, 2), data: new Int16Array(m.audio, 8), frames: (m.audio.byteLength - 8) / 4 };
@@ -321,7 +326,9 @@ async function start(m) {
       if (now - lastReport >= 1000) {
         post('status', { field, fps: (field - lastField) * 1000 / (now - lastReport), shown, size: size ? `${size >>> 16}x${size & 0xffff}` : '-',
           draws: stats(0), dispatches: stats(1), reads: stats(2), riding, sound: +(soundFrames / 48000).toFixed(1),
-          renderer: 'rust', submits: stats(3), scale: stats(4) / 4, workers: threaded ? 3 : 1 });
+          renderer: 'rust', submits: stats(3), scale: stats(4) / 4, workers: threaded ? 3 : 1,
+          disc: disc.progress?.() || null, discBoot: disc.bootOrder?.() || null });
+        disc.riding?.(riding);  // a streamed disc's background download waits while riding (disc_store.js)
         lastReport = now; lastField = field;
       }
       due = Math.max(due + period, now - 4 * period);
