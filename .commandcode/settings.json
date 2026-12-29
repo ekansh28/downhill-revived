@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Shell(powershell -NoProfile -Command \"Get-PSDrive -PSProvider FileSystem | Select-Object Name,@{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}},@{n='UsedGB';e={[math]::Round($_.Used/1GB,1)}} | Format-Table -AutoSize\")",
+      "Shell(powershell -NoProfile -Command \"if (Test-Path 'D:\\') { Write-Output 'D: EXISTS'; Get-ChildItem 'D:\\' -Force | Select-Object Mode,Name | Format-Table -AutoSize } else { Write-Output 'D: MISSING' }\")",
+      "powershell"
+    ],
+    "deny": [],
+    "defaultMode": "default"
+  },
+  "tasteLearning": true
+}

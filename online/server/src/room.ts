@@ -487,6 +487,8 @@ export class Room extends DurableObject<Env> {
 
   private async onStart(ws: WebSocket, st: RoomState): Promise<void> {
     if (st.race) return this.error(ws, "room_started", "The race is already running.");
+    // As the countdown and the client's Start: a race needs two members.
+    if (st.members.length < 2) return this.error(ws, "not_ready", "Need 2 players to start.");
     const waiting = st.members.filter((x) => !x.ready);
     if (waiting.length)
       return this.error(ws, "not_ready", `Not ready: ${waiting.map((x) => x.name).join(", ")}.`);

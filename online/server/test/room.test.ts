@@ -117,13 +117,25 @@ describe("lobby", () => {
     expect((await bo.json("error")).code).toBe("not_host");
     bo.sendJson({ type: "pick", rider: 7, bike: 2 });
     host.sendJson({ type: "settings", track: 5, laps: 3, seed: 1234 });
-    host.sendJson({ type: "settings", track: 999 });
-    expect((await host.json("error")).code).toBe("bad_value");
+    // The snapshot first: waiting for the error would discard it (json() skips other frames).
     const r = JSON.parse(
       (await host.next((f) => typeof f === "string" && JSON.parse(f).settings?.track === 5 && JSON.parse(f).members?.[1]?.rider === 7)) as string,
     );
     expect(r.settings).toEqual({ track: 5, laps: 3, seed: 1234 });
     expect(r.members[1]).toMatchObject({ rider: 7, bike: 2 });
+    host.sendJson({ type: "settings", track: 999 });
+    expect((await host.json("error")).code).toBe("bad_value");
+  });
+
+  it("does not start with the host alone", async () => {
+    const { host } = await Client.host("H");
+    host.sendJson({ type: "ready", ready: true });
+    await host.next((f) => typeof f === "string" && JSON.parse(f).members?.[0]?.ready);
+    host.sendJson({ type: "start" });
+    expect((await host.json("error")).code).toBe("not_ready");
+    host.sendJson({ type: "settings", track: 3 });
+    const r = JSON.parse((await host.next((f) => typeof f === "string" && JSON.parse(f).settings?.track === 3)) as string);
+    expect(r.started).toBe(false);
   });
 
   it("starts only when everyone is ready, assigning slots host first", async () => {

@@ -68,7 +68,8 @@ refusal carries both versions:
 0.1.0 knows no `client_outdated`: like any refusal it shows `message` on the ONLINE screen.
 0.2.0 and later show the same text and add an **Update Now** row (finding 054).
 
-Non-fatal errors (a non-host sending a host command, a `start` while someone is not ready)
+Non-fatal errors (a non-host sending a host command, a `start` while someone is not ready or
+the host is alone: `not_ready`)
 use the same `error` frame **without** a close; the client just shows `message`.
 
 ## Lobby (JSON text frames)
@@ -89,7 +90,7 @@ use the same `error` frame **without** a close; the client just shows `message`.
 
 {"type":"ready","ready":true}
 {"type":"kick","member":3}                          // host only
-{"type":"start"}                                    // host only; everyone (host included) must be ready
+{"type":"start"}                                    // host only; at least 2 members, all (host included) ready
 {"type":"pong","s":1734000000123}                   // echo of a server ping, see below
 {"type":"ping","t":12345.6}                          // optional client-side ping; the server answers "pong"
 {"type":"end"}                                       // host only: race over, back to the lobby
